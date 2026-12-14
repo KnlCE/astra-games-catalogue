@@ -915,7 +915,8 @@ test("needs-newer-astra: a STABLE release is refused, because Astra 0.2.7 instal
 });
 
 test("needs-newer-astra: any other compat finding beside it still refuses, and is said", async () => {
-  const other = { code: "unsafe-target", step: 2, detail: "writes outside the profile", params: {} };
+  // only needs-newer-astra is ever waived, whatever another code's params say
+  const other = { code: "unsafe-target", step: 2, detail: "writes outside the profile", params: { min_astra: "0.2.8" } };
   const c = await peakLike({ findings: [NEWER, other] });
   assert.equal(c.verdict, "refuse");
   assert.ok(c.findings.some((x) => x.code === "E_PROBE" && x.probe_code === "unsafe-target"), JSON.stringify(c.findings));
