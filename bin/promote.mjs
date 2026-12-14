@@ -18,8 +18,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { INDEX_SCHEMA, verifyDocuments, WITHDRAWN_SCHEMA } from "../lib/documents.mjs";
-import { applyPlan, planReleases, releasesApi, unconfiguredNotice } from "../lib/promote.mjs";
-import { loadPolicy } from "../lib/state.mjs";
+import { applyPlan, planReleases, releasesApi, unconfiguredNotice, WITHHOLD_ALL, withheldFromStable } from "../lib/promote.mjs";
+import { loadPolicy, loadState } from "../lib/state.mjs";
 import { loadTrust } from "../lib/trust.mjs";
 import { ROOT } from "../lib/vendored.mjs";
 
@@ -39,7 +39,16 @@ try {
     { envelope: withdrawn, domain: WITHDRAWN_SCHEMA, indexBody: index.signed },
   ], { kindKeys, now }).flat();
   if (problems.length) throw new Error(`the signed documents do not verify, so nothing is promoted: ${problems.join("; ")}`);
-  const plan = planReleases({ index: index.signed, withdrawn: withdrawn.signed, firstParty: policy.firstParty });
+  // unsigned, and read only to withhold a promotion (lib/promote.mjs header):
+  // a state that does not read withholds every promotion; demotions still run
+  let withheld;
+  try {
+    withheld = withheldFromStable(loadState(data));
+  } catch (e) {
+    console.log(`::warning title=Promote withheld::the catalogue state does not read (${e.message}): no release is made stable this run; revoked ones are still put back to prerelease`);
+    withheld = WITHHOLD_ALL;
+  }
+  const plan = planReleases({ index: index.signed, withdrawn: withdrawn.signed, firstParty: policy.firstParty, withheld });
   if (args.includes("--unconfigured")) {
     console.log(`::warning title=Promote not configured::${unconfiguredNotice(plan)}`);
     process.exit(0);

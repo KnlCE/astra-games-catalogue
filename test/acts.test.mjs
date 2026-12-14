@@ -17,7 +17,7 @@ import { buildWithdrawnBody, INDEX_SCHEMA, LIFTS_MAX, verifyDocuments, withdrawn
 import { clientEntryId, entryKey, subjectKey } from "../lib/model.mjs";
 import { listProblemsIntroduced, tryAct, unsignable } from "../lib/pipeline.mjs";
 import { loadState } from "../lib/state.mjs";
-import { applyPlan, planReleases, unconfiguredNotice } from "../lib/promote.mjs";
+import { applyPlan, planReleases, unconfiguredNotice, WITHHOLD_ALL, withheldFromStable } from "../lib/promote.mjs";
 import { act, candidate, FOO_DESCRIPTOR, makeCatalogue, T0 } from "./catalogue.mjs";
 
 const GI = { slug: "peak-gi", repo_id: 920000001, account: "author" };
@@ -195,6 +195,27 @@ test("M_PROMOTE lists a first-party prerelease, and promote.yml's plan then make
   c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
   const plan2 = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty });
   assert.deepEqual(plan2.map((p) => p.want_prerelease), [true]);
+});
+
+test("promote never makes stable a listed first-party release Astra 0.2.7 cannot run (compat_floor); an unmarked one it does; a revoke still demotes a marked one", () => {
+  const c = makeCatalogue();
+  const marked = candidate(FP);
+  marked.meta.compat_floor = "0.2.8";
+  const plain = candidate({ ...FP, version: "1.1.0" });
+  c.sign({ candidates: [marked, plain] });
+  c.sign({ acts: [ACTS.M_PROMOTE(), act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0" })] });
+  const entries = c.state("entries.json");
+  assert.deepEqual(entries.map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor]), [["1.0.0", "listed", "0.2.8"], ["1.1.0", "listed", undefined]], "the marker survives sign and M_PROMOTE");
+  const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
+  const withheld = withheldFromStable(loadState(c.data));
+  const plan = () => planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, withheld }).map((p) => [p.tag, p.want_prerelease]);
+  assert.deepEqual(plan(), [["v1.1.0", false]], "1.0.0 is listed and stays a prerelease on GitHub");
+  c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
+  assert.deepEqual(plan(), [["v1.0.0", true], ["v1.1.0", true]], "the marker never withholds a demotion");
+  // a state that does not read withholds every promotion, and only that
+  const all = (w) => planReleases({ index: c.dist("games-index.json").signed, withdrawn: { rows: [] }, firstParty, withheld: w }).length;
+  assert.equal(all(WITHHOLD_ALL), 0);
+  assert.equal(all(new Set()), 2);
 });
 
 test("promote.yml without the first-party App: the notice counts what the plan would have done, and nothing is applied", () => {

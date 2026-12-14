@@ -6,7 +6,9 @@
 # release the index lists becomes stable, one a revoke covers goes back to
 # prerelease. It runs after a successful Sign, verifies both documents'
 # signatures under the games kind keys of the root-signed trust.json before
-# acting, and never signs.
+# acting, and never signs. A listed release Astra 0.2.7 cannot run (the
+# state's compat_floor, lib/promote.mjs withheldFromStable) stays a
+# prerelease: that unsigned read can only withhold a promotion.
 #
 # Its token is a GitHub App's, minted per run, limited to contents:write on
 # the first-party repositories; the App's private key is in the
