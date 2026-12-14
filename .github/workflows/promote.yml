@@ -6,7 +6,10 @@
 # release the index lists becomes stable, one a revoke covers goes back to
 # prerelease. It runs after a successful Sign, verifies both documents'
 # signatures under the games kind keys of the root-signed trust.json before
-# acting, and never signs.
+# acting, and never signs. A release is made stable only when the catalogue
+# state (unsigned) has its row and no compat_floor on it; a release Astra
+# 0.2.7 cannot run is kept a prerelease, and one without a row is held back
+# (lib/promote.mjs planReleases). The state can only hold back, never promote.
 #
 # Its token is a GitHub App's, minted per run, limited to contents:write on
 # the first-party repositories; the App's private key is in the

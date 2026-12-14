@@ -18,7 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { INDEX_SCHEMA, verifyDocuments, WITHDRAWN_SCHEMA } from "../lib/documents.mjs";
-import { applyPlan, planReleases, releasesApi, unconfiguredNotice } from "../lib/promote.mjs";
+import { applyPlan, planReleases, readPromoteState, releasesApi, unconfiguredNotice } from "../lib/promote.mjs";
 import { loadPolicy } from "../lib/state.mjs";
 import { loadTrust } from "../lib/trust.mjs";
 import { ROOT } from "../lib/vendored.mjs";
@@ -39,9 +39,13 @@ try {
     { envelope: withdrawn, domain: WITHDRAWN_SCHEMA, indexBody: index.signed },
   ], { kindKeys, now }).flat();
   if (problems.length) throw new Error(`the signed documents do not verify, so nothing is promoted: ${problems.join("; ")}`);
-  const plan = planReleases({ index: index.signed, withdrawn: withdrawn.signed, firstParty: policy.firstParty });
+  // unsigned: it can only hold a release back from stable (lib/promote.mjs header)
+  const { state, warning } = readPromoteState(data);
+  if (warning) console.log(`::warning title=Promote held back::${warning}`);
+  const { plan, held } = planReleases({ index: index.signed, withdrawn: withdrawn.signed, firstParty: policy.firstParty, state });
+  for (const h of held) console.log(`::notice title=Kept a prerelease::${h.repo} ${h.tag}: ${h.why}`);
   if (args.includes("--unconfigured")) {
-    console.log(`::warning title=Promote not configured::${unconfiguredNotice(plan)}`);
+    console.log(`::warning title=Promote not configured::${unconfiguredNotice(plan, held)}`);
     process.exit(0);
   }
   if (!args.includes("--apply")) {
