@@ -857,6 +857,85 @@ test("first-party: a 0.2.7 source of its own repository runs compat (R30); compa
   assert.ok(!probe2.calls.some((a) => a[0] === "compat"));
 });
 
+// ── a first-party release Astra 0.2.7 cannot run (gi-probe compat needs-newer-astra) ──
+
+const NEWER = { code: "needs-newer-astra", step: 1, detail: "uses ${astra_pack_inbox}", params: { min_astra: "0.2.8", placeholder: "astra_pack_inbox", refused: "unknown-placeholder" } };
+
+/** PEAK 0.4.x's shape: a [[files]] rule into ${astra_pack_inbox}, and min_astra as given (null: none). */
+async function peakLike({ minAstra = "0.2.8", prerelease = true, findings = [NEWER] } = {}) {
+  let text = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK");
+  if (minAstra !== null) text = text.replace('version = "1.0.0"\n', `version = "1.0.0"\nmin_astra = "${minAstra}"\n`);
+  text += '\n[[files]]\nfrom = "astra/packs/**"\nto = "${astra_pack_inbox}/"\n';
+  const zip = makeZip({ "astra-gi.toml": text, "BepInEx/plugins/Staging.dll": "not really a dll", "astra/packs/hat.astrapack.txt": "x" });
+  const pins = [{ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) }];
+  return (await firstPartyRun({ zip, pins, prerelease, probe: fakeProbe({ compat: { findings } }) })).c;
+}
+
+test("needs-newer-astra: a first-party prerelease declaring min_astra 0.2.8 is listed for 0.2.8+, marked never to be made stable", async () => {
+  const c = await peakLike();
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.ok(!c.findings.some((f) => f.probe_code === "needs-newer-astra"), JSON.stringify(c.findings));
+  assert.equal(c.entry.min_astra, "0.2.8");
+  assert.equal(c.meta.status, "prerelease");
+  assert.equal(c.meta.compat_floor, "0.2.8");
+});
+
+test("needs-newer-astra: a declared min_astra above compat's floor is the entry's", async () => {
+  const c = await peakLike({ minAstra: "0.2.9" });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.equal(c.entry.min_astra, "0.2.9");
+  assert.equal(c.meta.compat_floor, "0.2.8");
+});
+
+test("needs-newer-astra: no min_astra in the manifest is refused as before (the 0.2.8 default is not the author's word)", async () => {
+  const c = await peakLike({ minAstra: null });
+  assert.equal(c.verdict, "refuse");
+  const f = c.findings.find((x) => x.code === "E_PROBE" && x.probe_code === "needs-newer-astra");
+  assert.ok(f, JSON.stringify(c.findings));
+  assert.match(f.message, /declares integration\.min_astra = "0\.2\.8" or later; it declares none$/);
+  assert.equal(c.entry, undefined);
+});
+
+test("needs-newer-astra: a declared min_astra below compat's floor is refused", async () => {
+  const c = await peakLike({ minAstra: "0.2.7" });
+  assert.equal(c.verdict, "refuse");
+  const f = c.findings.find((x) => x.code === "E_PROBE" && x.probe_code === "needs-newer-astra");
+  assert.ok(f, JSON.stringify(c.findings));
+  assert.match(f.message, /it declares "0\.2\.7"$/);
+});
+
+test("needs-newer-astra: a STABLE release is refused, because Astra 0.2.7 installs the newest stable GitHub release", async () => {
+  const c = await peakLike({ prerelease: false });
+  assert.equal(c.verdict, "refuse");
+  const f = c.findings.find((x) => x.code === "E_STABLE_NEEDS_NEWER_ASTRA");
+  assert.ok(f, JSON.stringify(c.findings));
+  assert.equal(f.probe_code, "needs-newer-astra");
+  assert.match(f.message, /reaches Astra 0\.2\.7's users: 0\.2\.7 installs the newest stable release .* Publish it as a prerelease/);
+  assert.ok(!c.findings.some((x) => x.code === "E_PROBE"), JSON.stringify(c.findings));
+});
+
+test("needs-newer-astra: any other compat finding beside it still refuses, and is said", async () => {
+  const other = { code: "unsafe-target", step: 2, detail: "writes outside the profile", params: {} };
+  const c = await peakLike({ findings: [NEWER, other] });
+  assert.equal(c.verdict, "refuse");
+  assert.ok(c.findings.some((x) => x.code === "E_PROBE" && x.probe_code === "unsafe-target"), JSON.stringify(c.findings));
+  assert.equal(c.entry, undefined);
+  // a needs-newer-astra floor that is not a version is gi-probe's refusal as ever
+  const odd = await peakLike({ findings: [{ ...NEWER, params: { ...NEWER.params, min_astra: "next" } }] });
+  assert.equal(odd.verdict, "refuse");
+  assert.ok(odd.findings.some((x) => x.code === "E_PROBE" && x.probe_code === "needs-newer-astra"), JSON.stringify(odd.findings));
+});
+
+test("needs-newer-astra: two placeholders with two floors take the higher, and the manifest must reach it", async () => {
+  const higher = { ...NEWER, detail: "uses ${astra_next}", field: "files[1].to", params: { min_astra: "0.2.9", placeholder: "astra_next", refused: "unknown-placeholder" } };
+  const low = await peakLike({ findings: [NEWER, higher] });
+  assert.equal(low.verdict, "refuse", "0.2.8 declared, 0.2.9 needed");
+  const ok = await peakLike({ minAstra: "0.2.9", findings: [NEWER, higher] });
+  assert.equal(ok.verdict, "accept", JSON.stringify(ok.findings));
+  assert.equal(ok.meta.compat_floor, "0.2.9");
+  assert.equal(ok.entry.min_astra, "0.2.9");
+});
+
 test("a knowledge folder over 64 MiB is refused by its declared size, before an entry is inflated", () => {
   // review finding: the cap was checked after z.read(), so one huge entry was inflated in full first
   const zip = path.join(tmpdir("kb-cap-"), "big.zip");
