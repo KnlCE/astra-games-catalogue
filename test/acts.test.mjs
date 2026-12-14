@@ -218,6 +218,24 @@ test("promote never makes stable a listed first-party release Astra 0.2.7 cannot
   assert.equal(all(new Set()), 2);
 });
 
+test("sign refuses a compat_floor candidate that is stable, community, or whose entry is below the floor", () => {
+  const c = makeCatalogue();
+  const stable = candidate({ ...FP, status: "listed" });
+  stable.meta.compat_floor = "0.2.8";
+  const low = candidate({ ...FP, version: "1.1.0" });
+  low.meta.compat_floor = "0.2.9";
+  const odd = candidate({ ...FP, version: "1.2.0" });
+  odd.meta.compat_floor = 8;
+  const community = candidate({ slug: "floored", repo_id: 920000010, status: "prerelease" });
+  community.meta.compat_floor = "0.2.8";
+  const r = c.sign({ candidates: [stable, low, odd, community] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["refused", "refused", "refused", "refused"], JSON.stringify(r.accepted));
+  assert.match(r.accepted[0].reason, /not a first-party prerelease: Astra 0\.2\.7 would install it/);
+  assert.match(r.accepted[1].reason, /needs Astra 0\.2\.9 and its entry says min_astra 0\.2\.8/);
+  assert.match(r.accepted[2].reason, /compat_floor 8 is not a version/);
+  assert.match(r.accepted[3].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party prerelease/);
+});
+
 test("promote.yml without the first-party App: the notice counts what the plan would have done, and nothing is applied", () => {
   const c = seeded();
   c.sign({ acts: [ACTS.M_PROMOTE()] });
