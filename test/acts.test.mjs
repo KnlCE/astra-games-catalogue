@@ -17,8 +17,9 @@ import { buildWithdrawnBody, INDEX_SCHEMA, LIFTS_MAX, verifyDocuments, withdrawn
 import { clientEntryId, entryKey, subjectKey } from "../lib/model.mjs";
 import { listProblemsIntroduced, tryAct, unsignable } from "../lib/pipeline.mjs";
 import { loadState } from "../lib/state.mjs";
-import { applyPlan, planReleases, unconfiguredNotice, WITHHOLD_ALL, withheldFromStable } from "../lib/promote.mjs";
+import { applyPlan, planReleases, readPromoteState, unconfiguredNotice } from "../lib/promote.mjs";
 import { act, candidate, FOO_DESCRIPTOR, makeCatalogue, T0 } from "./catalogue.mjs";
+import { tmpdir } from "./helpers.mjs";
 
 const GI = { slug: "peak-gi", repo_id: 920000001, account: "author" };
 const FOO = { slug: "foo", repo_id: 920000002, account: "first", owner_id: 800000002, kind: "foundation", engine: "foo-engine", descriptor: FOO_DESCRIPTOR, version: "0.1.0", manifest_id: "first.foo" };
@@ -184,7 +185,7 @@ test("M_PROMOTE lists a first-party prerelease, and promote.yml's plan then make
   const index = c.dist("games-index.json").signed;
   assert.ok(index.entries.some((e) => e.id === "mihailinl/astra-peak"));
   const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
-  const plan = planReleases({ index, withdrawn: c.dist("games-withdrawn.json").signed, firstParty });
+  const { plan } = planReleases({ index, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state: loadState(c.data) });
   assert.deepEqual(plan.map((p) => [p.repo_id, p.want_prerelease]), [[1409552680, false]]);
   const calls = [];
   const api = { async getRelease() { return { id: 7, prerelease: true }; }, async setPrerelease(r, id, v) { calls.push([r, id, v]); } };
@@ -193,29 +194,70 @@ test("M_PROMOTE lists a first-party prerelease, and promote.yml's plan then make
   assert.equal(out[0].to, "stable");
   // a revoke demotes it again (M7)
   c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
-  const plan2 = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty });
+  const { plan: plan2 } = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state: loadState(c.data) });
   assert.deepEqual(plan2.map((p) => p.want_prerelease), [true]);
 });
 
-test("promote never makes stable a listed first-party release Astra 0.2.7 cannot run (compat_floor); an unmarked one it does; a revoke still demotes a marked one", () => {
+/** A catalogue with first-party astra-peak 1.0.0 marked compat_floor 0.2.8 and 1.1.0 unmarked, both promoted (listed). */
+function flooredCatalogue() {
   const c = makeCatalogue();
   const marked = candidate(FP);
   marked.meta.compat_floor = "0.2.8";
-  const plain = candidate({ ...FP, version: "1.1.0" });
-  c.sign({ candidates: [marked, plain] });
+  c.sign({ candidates: [marked, candidate({ ...FP, version: "1.1.0" })] });
   c.sign({ acts: [ACTS.M_PROMOTE(), act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0" })] });
+  const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
+  const planFor = (state, withdrawn = c.dist("games-withdrawn.json").signed) => planReleases({ index: c.dist("games-index.json").signed, withdrawn, firstParty, state });
+  return { c, planFor };
+}
+const tags = ({ plan }) => plan.map((p) => [p.tag, p.want_prerelease]);
+
+test("promote never makes stable a listed first-party release Astra 0.2.7 cannot run (compat_floor); an unmarked one it does; a revoke still demotes a marked one", () => {
+  const { c, planFor } = flooredCatalogue();
   const entries = c.state("entries.json");
   assert.deepEqual(entries.map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor]), [["1.0.0", "listed", "0.2.8"], ["1.1.0", "listed", undefined]], "the marker survives sign and M_PROMOTE");
-  const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
-  const withheld = withheldFromStable(loadState(c.data));
-  const plan = () => planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, withheld }).map((p) => [p.tag, p.want_prerelease]);
-  assert.deepEqual(plan(), [["v1.1.0", false]], "1.0.0 is listed and stays a prerelease on GitHub");
+  const r = planFor(loadState(c.data));
+  assert.deepEqual(tags(r), [["v1.0.0", true], ["v1.1.0", false]], "1.0.0 is listed and kept a prerelease on GitHub; 1.1.0 is made stable");
+  assert.equal(r.plan[0].why, "needs Astra >= 0.2.8: kept a prerelease");
+  assert.deepEqual(r.held.map((h) => [h.tag, h.floor]), [["v1.0.0", "0.2.8"]]);
+  assert.match(unconfiguredNotice(r.plan, r.held), /: 1 listed first-party release\(s\) left .*, 0 revoked one\(s\) not put back to prerelease, 1 held back from stable by the catalogue state/);
   c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
-  assert.deepEqual(plan(), [["v1.0.0", true], ["v1.1.0", true]], "the marker never withholds a demotion");
-  // a state that does not read withholds every promotion, and only that
-  const all = (w) => planReleases({ index: c.dist("games-index.json").signed, withdrawn: { rows: [] }, firstParty, withheld: w }).length;
-  assert.equal(all(WITHHOLD_ALL), 0);
-  assert.equal(all(new Set()), 2);
+  const revoked = planFor(loadState(c.data));
+  assert.deepEqual(tags(revoked), [["v1.0.0", true], ["v1.1.0", true]], "the marker never withholds a demotion");
+  assert.deepEqual(revoked.plan.map((p) => p.why), ["revoked: demote (M7)", "revoked: demote (M7)"]);
+});
+
+test("promote puts a marked release somebody made stable by hand back to prerelease, and leaves a marked prerelease alone", async () => {
+  const { c, planFor } = flooredCatalogue();
+  const { plan } = planFor(loadState(c.data));
+  const calls = [];
+  const api = (stable) => ({ async getRelease(_r, tag) { return { id: tag === "v1.0.0" ? 7 : 8, prerelease: !stable.includes(tag) }; }, async setPrerelease(r, id, v) { calls.push([id, v]); } });
+  await applyPlan(plan, api(["v1.0.0"]));
+  assert.deepEqual(calls, [[7, true], [8, false]], "the hand-made stable 1.0.0 goes back to prerelease; 1.1.0 is made stable");
+  calls.length = 0;
+  await applyPlan(plan, api([]));
+  assert.deepEqual(calls, [[8, false]], "a marked prerelease is left a prerelease");
+});
+
+test("promote against a data checkout without entries.json, or a state that does not read, makes nothing stable and still demotes", () => {
+  const { c, planFor } = flooredCatalogue();
+  const empty = readPromoteState(tmpdir("agc-nostate-"));
+  assert.equal(empty.warning, null);
+  const none = planFor(empty.state);
+  assert.deepEqual(tags(none), [], "no state row: neither release is made stable");
+  assert.deepEqual(none.held.map((h) => [h.tag, h.floor, h.why]), [["v1.0.0", null, "the catalogue state has no row of this release"], ["v1.1.0", null, "the catalogue state has no row of this release"]]);
+  const broken = tmpdir("agc-badstate-");
+  fs.writeFileSync(path.join(broken, "entries.json"), "{not json");
+  const bad = readPromoteState(broken);
+  assert.equal(bad.state, null);
+  assert.match(bad.warning, /^the catalogue state does not read \(.*\): no release is made stable this run/);
+  assert.deepEqual(tags(planFor(bad.state)), []);
+  assert.equal(planFor(bad.state).held.length, 2);
+  const revoke = { rows: [{ act: "revoke", repo_id: 1409552680, versions: "*" }] };
+  assert.deepEqual(tags(planFor(bad.state, revoke)), [["v1.0.0", true], ["v1.1.0", true]], "a revoke still demotes without the state");
+  // a state row of another digest is not the signed release
+  const other = loadState(c.data);
+  other.entries[1].entry.source.sha256 = "f".repeat(64);
+  assert.deepEqual(tags(planFor(other)), [["v1.0.0", true]]);
 });
 
 test("sign refuses a compat_floor candidate that is stable, community, or whose entry is below the floor", () => {
@@ -240,10 +282,10 @@ test("promote.yml without the first-party App: the notice counts what the plan w
   const c = seeded();
   c.sign({ acts: [ACTS.M_PROMOTE()] });
   const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
-  const plan = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty });
-  assert.match(unconfiguredNotice(plan), /^promote not configured \(no PROMOTE_APP_ID .*\): 1 listed first-party release\(s\) left .*, 0 revoked one\(s\) not put back to prerelease$/);
+  const { plan } = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state: loadState(c.data) });
+  assert.match(unconfiguredNotice(plan), /^promote not configured \(no PROMOTE_APP_ID .*\): 1 listed first-party release\(s\) left .*, 0 revoked one\(s\) not put back to prerelease, 0 held back from stable by the catalogue state \(.*\)$/);
   c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
-  const plan2 = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty });
+  const { plan: plan2 } = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state: loadState(c.data) });
   assert.match(unconfiguredNotice(plan2), /: 0 listed first-party release\(s\) .*, 1 revoked one\(s\) not put back/);
   assert.match(unconfiguredNotice([]), /: 0 listed .*, 0 revoked/);
 });
@@ -1158,7 +1200,7 @@ test("M_LIFT of a first-party revoke: promote.yml's plan makes the release stabl
   const c = seeded();
   c.sign({ acts: [ACTS.M_PROMOTE()] });
   const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
-  const plan = () => planReleases({ index: c.dist("games-index.json").signed, withdrawn: withdrawnOf(c), firstParty }).map((p) => p.want_prerelease);
+  const plan = () => planReleases({ index: c.dist("games-index.json").signed, withdrawn: withdrawnOf(c), firstParty, state: loadState(c.data) }).plan.map((p) => p.want_prerelease);
   c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
   assert.deepEqual(plan(), [true]);
   c.sign({ acts: [lift({ repo_id: 1409552680, versions: "*" })] });
