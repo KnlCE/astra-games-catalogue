@@ -438,7 +438,7 @@ test("promote against a data checkout without entries.json, or a state that does
   assert.deepEqual(tags(planFor(other)), [["v1.0.0", true]]);
 });
 
-test("sign refuses a compat_floor candidate that is community, not a GitHub prerelease, or whose entry is below the floor or whose floor is no version; a pinned first-party GitHub prerelease with one is listed at once", () => {
+test("sign refuses a compat_floor candidate that is community, not a GitHub prerelease (or an old one that was not), or whose entry is below the floor or whose floor is no version; a pinned first-party GitHub prerelease with one is listed at once", () => {
   const c = makeCatalogue();
   const plain = candidate({ ...FP, status: "listed" });
   plain.meta.compat_floor = "0.2.8";
@@ -446,9 +446,13 @@ test("sign refuses a compat_floor candidate that is community, not a GitHub prer
   const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
   fp.pins.push({ repository_id: FP.repo_id, tag: "v1.0.0", asset: "astra-gi.zip", sha256: plain.entry.source.sha256 });
   fs.writeFileSync(fpFile, JSON.stringify(fp));
-  const noFlag = candidate({ ...FP, version: "1.3.0" });
+  // from before the flag was recorded: no flag, and the status was GitHub's flag then
+  const noFlag = candidate({ ...FP, version: "1.3.0", status: "listed" });
   delete noFlag.meta.github_prerelease;
   noFlag.meta.compat_floor = "0.2.8";
+  const oldEvidence = candidate({ ...FP, version: "1.5.0", status: "prerelease" });
+  delete oldEvidence.meta.github_prerelease;
+  oldEvidence.meta.compat_floor = "0.2.8";
   const stableOnGithub = candidate({ ...FP, version: "1.4.0", github_prerelease: false });
   stableOnGithub.meta.compat_floor = "0.2.8";
   const low = candidate({ ...FP, version: "1.1.0" });
@@ -459,15 +463,15 @@ test("sign refuses a compat_floor candidate that is community, not a GitHub prer
   community.meta.compat_floor = "0.2.8";
   const communityListed = candidate({ slug: "floored-listed", repo_id: 920000011, status: "listed", github_prerelease: true });
   communityListed.meta.compat_floor = "0.2.8";
-  const r = c.sign({ candidates: [plain, noFlag, stableOnGithub, low, odd, community, communityListed] });
-  assert.deepEqual(r.accepted.map((a) => a.result), ["listed", "refused", "refused", "refused", "refused", "refused", "refused"], JSON.stringify(r.accepted));
+  const r = c.sign({ candidates: [plain, noFlag, stableOnGithub, low, odd, community, communityListed, oldEvidence] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["listed", "refused", "refused", "refused", "refused", "refused", "refused", "prerelease"], JSON.stringify(r.accepted));
   assert.match(r.accepted[1].reason, /mihailinl\/astra-peak 1\.3\.0 needs Astra 0\.2\.8 and the candidate does not say it is a GitHub prerelease/);
   assert.match(r.accepted[2].reason, /mihailinl\/astra-peak 1\.4\.0 needs Astra 0\.2\.8 and the candidate does not say it is a GitHub prerelease/);
   assert.match(r.accepted[3].reason, /needs Astra 0\.2\.9 and its entry says min_astra 0\.2\.8/);
   assert.match(r.accepted[4].reason, /compat_floor 8 is not a version/);
   assert.match(r.accepted[5].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
   assert.match(r.accepted[6].reason, /author\/floored-listed 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
-  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.id, e.meta.status, e.meta.compat_floor, e.meta.github_prerelease]), [["mihailinl/astra-peak", "listed", "0.2.8", true]]);
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor, e.meta.github_prerelease]), [["1.0.0", "listed", "0.2.8", true], ["1.5.0", "prerelease", "0.2.8", undefined]], "an old candidate's \"prerelease\" is its evidence, and it keeps its status");
 });
 
 test("promote.yml without the first-party App: the notice counts what the plan would have done, and nothing is applied", () => {

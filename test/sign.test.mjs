@@ -1133,6 +1133,31 @@ test("require_pin false is not a pin: a plain-tag first-party GitHub prerelease 
   assert.deepEqual(c3.sign({ candidates: [cand] }).accepted.map((a) => a.result), ["listed"], "a pin that names these bytes lists it");
 });
 
+test("an OLD floored first-party hold (no github_prerelease, status prerelease) is held, then admitted once its pin lands, or by M_RELEASE_HOLD; an old one that was stable is refused", () => {
+  const old = { status: "prerelease", compat_floor: "0.2.8" };
+  const viaPin = heldFirstParty(old);
+  assert.equal(viaPin.held.meta.github_prerelease, undefined);
+  viaPin.pin(viaPin.sha);
+  const r = viaPin.c.sign({ now: T0 + 10 });
+  assert.deepEqual(r.pinnedHoldsAdmitted.map((a) => a.result), ["prerelease"], JSON.stringify(r.warnings));
+  assert.deepEqual(r.warnings, []);
+  assert.equal(viaPin.c.state("holds.json").length, 0);
+  const row = entryRow(viaPin.c);
+  assert.deepEqual([row.meta.status, row.meta.compat_floor, row.meta.github_prerelease], ["prerelease", "0.2.8", undefined]);
+  // a moderator's accept does not lose the hold to a refusal
+  const viaAct = heldFirstParty(old);
+  const out = viaAct.c.sign({ acts: [act("M_RELEASE_HOLD", { hold_id: holdIdAt(), decision: "accept" }, T0 + 10)], now: T0 + 10 });
+  assert.deepEqual(out.refusedActs ?? [], []);
+  assert.deepEqual([entryRow(viaAct.c).meta.status, entryRow(viaAct.c).meta.compat_floor], ["prerelease", "0.2.8"]);
+  assert.deepEqual(indexIds(viaAct.c), []);
+  // an old floored candidate that was stable (status listed) is refused, as a stable one reaches Astra 0.2.7
+  const c = makeCatalogue();
+  const stable = candidate({ ...FP_PEAK, version: "9.9.8", verdict: "hold", findings: UNPINNED, status: "listed", compat_floor: "0.2.8" });
+  const refused = c.sign({ candidates: [stable] });
+  assert.deepEqual(refused.accepted.map((a) => a.result), ["refused"]);
+  assert.match(refused.accepted[0].reason, /does not say it is a GitHub prerelease/);
+});
+
 test("accept decides the status itself: ingest's word does not list an unpinned release, and does not hold back a pinned one; a candidate without the flag keeps its status", () => {
   const c = makeCatalogue();
   const fpFile = path.join(c.root, "first-party.json");
