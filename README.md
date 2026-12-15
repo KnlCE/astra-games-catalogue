@@ -92,9 +92,10 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   pull request is the team's rights statement for exactly the bytes it pins. It
   covers the content parts only when it names the rights text of every part
   kind the zip carries (`animations`, `character`, `art` and `audio` are each
-  covered by `market.rights.<kind>`); a pin without the map, or one that misses
-  a kind, leaves the parts waiting as for any release. A malformed map ends
-  the run.
+  covered by `market.rights.<kind>`); the entry records only the texts of the
+  kinds present, as for a community entry. A pin without the map, or one that
+  misses a kind, leaves the parts waiting as for any release. A malformed map
+  ends the run.
 
 **What it has not proven:** that anybody read the code. A release is listed
 the moment it passes, labelled **«Не проверено модераторами»**. A moderator may

@@ -662,6 +662,15 @@ test("first-party content: a pin that names every kind of the zip covers them al
   assert.deepEqual(c.entry.content_confirmed, both);
 });
 
+test("first-party content: the entry records only the texts of the kinds present, as a community entry does", async () => {
+  const wide = { ...ANIMATIONS_MAP, "market.rights.art": 2, "market.rights.audio": 3, "market.rights.character": 1, "market.install.line": 1 };
+  const { c } = await peakContent({ map: wide });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.deepEqual(c.entry.content_confirmed, ANIMATIONS_MAP, "no art, audio or character part: none of their texts");
+  const art = await peakContent({ kinds: ["animations", "art"], map: wide });
+  assert.deepEqual(art.c.entry.content_confirmed, { "market.rights.animations": 1, "market.rights.art": 2 });
+});
+
 test("first-party content: a pin with no content_confirmed leaves the parts unconfirmed, as before", async () => {
   const { c } = await peakContent();
   assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
@@ -742,6 +751,7 @@ test("first-party content: a lease that confirms the parts still lists a first-p
 test("first-party content: the gate takes a map only for every kind present, and no kind that is not a text's", () => {
   const part = (kind) => ({ path: `p/${kind}`, kind, sha256: "a".repeat(64) });
   assert.deepEqual(firstPartyRightsGate([part("animations")], ANIMATIONS_MAP), { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP });
+  assert.deepEqual(firstPartyRightsGate([part("animations"), part("animations")], { "market.rights.audio": 9, ...ANIMATIONS_MAP }).contentConfirmed, ANIMATIONS_MAP, "the map's other texts are left out");
   assert.equal(firstPartyRightsGate([], ANIMATIONS_MAP), null, "no parts, nothing to cover (rightsGate's own answer stands)");
   assert.equal(firstPartyRightsGate([part("animations")], null), null);
   assert.equal(firstPartyRightsGate([part("animations")], {}), null);
