@@ -86,7 +86,18 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   is asked about again, and a release waits (`W_CONTENT_UNCONFIRMED`) until
   every part is confirmed. The entry records which text versions they were
   confirmed under (`content_confirmed`); who confirmed, and when, stays in
-  the plugins service.
+  the plugins service. A first-party release has no author to ask, so its pin
+  row in `first-party.json` may carry `content_confirmed`, a map
+  `{text_id: text_version}` (`{"market.rights.animations": 1}`): the merged pin
+  pull request is the team's rights statement for exactly the bytes it pins,
+  read again when the release is listed, so a statement withdrawn since ingest
+  lists nothing, a released hold included. It
+  covers the content parts only when it names the rights text of every part
+  kind the zip carries (`animations`, `character`, `art` and `audio` are each
+  covered by `market.rights.<kind>`); the entry records only the texts of the
+  kinds present, as for a community entry. A pin without the map, or one that
+  misses a kind, leaves the parts waiting as for any release. A malformed map
+  is ignored with a warning (the release it pins waits); it never stops a run.
 
 **What it has not proven:** that anybody read the code. A release is listed
 the moment it passes, labelled **«Не проверено модераторами»**. A moderator may

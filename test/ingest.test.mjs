@@ -12,14 +12,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
+import { acceptCandidate, acceptHeldCandidate } from "../lib/accept.mjs";
 import { bindingTokenSha256, ingestRelease, parseRequest } from "../lib/ingest.mjs";
 import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
+import { firstPartyContentRights } from "../lib/provenance.mjs";
+import { firstPartyRightsGate } from "../lib/rights.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
-import { emptyModeration } from "../lib/state.mjs";
+import { emptyModeration, loadPolicy } from "../lib/state.mjs";
 import { makeCatalogue, T0 } from "./catalogue.mjs";
-import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
+import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeGlb, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
 
 const reserved = loadReserved();
 const firstParty = JSON.parse(fs.readFileSync(path.join(ROOT, "first-party.json"), "utf8"));
@@ -36,10 +39,10 @@ function stagingZip(manifestText = fixtureText("astra-gi.toml")) {
   return makeZip({ "astra-gi.toml": manifestText, "BepInEx/plugins/Staging.dll": "not really a dll" });
 }
 
-async function run({ zip = stagingZip(), state = emptyState(), certificate = {}, gh = null, probe = null, github = null, request = REQUEST } = {}) {
+async function run({ zip = stagingZip(), state = emptyState(), certificate = {}, gh = null, probe = null, github = null, request = REQUEST, policy = { firstParty, loaders } } = {}) {
   return ingestRelease({
     request,
-    policy: { firstParty, loaders },
+    policy,
     state,
     reserved,
     deps: {
@@ -621,6 +624,296 @@ async function peakAt({ tag, version, prerelease, pinned = true, pin = null, req
   return { ...(await firstPartyRun({ zip, pins, prerelease, tag, requirePin })), zip };
 }
 
+// ── first-party content rights: the pin states them (first-party.json pins[].content_confirmed) ──
+//
+// A first-party release has no account, so its lease never carries confirmed[]
+// and no site page exists where anyone could confirm. The pin binds the exact
+// zip, so a pin row carrying `content_confirmed` is the team's statement for
+// those bytes' content parts.
+
+const ANIMATION_GLB = makeGlb({ extensions: { VRMC_vrm_animation: {} }, extensionsUsed: ["VRMC_vrm_animation"] });
+const ANIMATIONS_MAP = { "market.rights.animations": 1 };
+
+/** astra.peak at v1.0.0 with the content parts of `kinds` ("animations" and/or "art"), pinned (with `map` as the pin's content_confirmed) unless `pinned` is false. */
+async function peakContent({ kinds = ["animations"], map = null, pinned = true, ...rest } = {}) {
+  const parts = { animations: ["animations/run.glb", ANIMATION_GLB], art: ["art/cover.png", CONTENT_PNG] };
+  let manifest = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK");
+  const files = { "BepInEx/plugins/Staging.dll": Buffer.from("not really a dll") };
+  for (const kind of kinds) {
+    const [file, bytes] = parts[kind];
+    manifest += `\n[[integration.content]]\npath = "${file}"\nkind = "${kind}"\ntitle = "${kind}"\ncredit = "astra"\nlicence = "CC0-1.0"\n`;
+    files[file] = bytes;
+  }
+  const zip = makeZipBytes({ "astra-gi.toml": manifest, ...files });
+  const pin = { repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip), ...(map ? { content_confirmed: map } : {}) };
+  return { ...(await firstPartyRun({ zip, pins: pinned ? [pin] : [], ...rest })), zip, pin };
+}
+
+test("first-party content: a pinned release whose pin carries content_confirmed is listed with it, and asks nobody", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.ok(!codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.deepEqual(c.entry.content.map((p) => [p.path, p.kind]), [["animations/run.glb", "animations"]]);
+  assert.deepEqual(c.entry.content_confirmed, ANIMATIONS_MAP, "the pin's own map");
+  assert.notEqual(c.entry.content_confirmed, pin.content_confirmed, "a copy: the entry never aliases the policy");
+});
+
+test("first-party content: a pin that names every kind of the zip covers them all", async () => {
+  const both = { ...ANIMATIONS_MAP, "market.rights.art": 2 };
+  const { c } = await peakContent({ kinds: ["animations", "art"], map: both });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.deepEqual(c.entry.content_confirmed, both);
+});
+
+test("first-party content: the entry records only the texts of the kinds present, as a community entry does", async () => {
+  const wide = { ...ANIMATIONS_MAP, "market.rights.art": 2, "market.rights.audio": 3, "market.rights.character": 1, "market.install.line": 1 };
+  const { c } = await peakContent({ map: wide });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.deepEqual(c.entry.content_confirmed, ANIMATIONS_MAP, "no art, audio or character part: none of their texts");
+  const art = await peakContent({ kinds: ["animations", "art"], map: wide });
+  assert.deepEqual(art.c.entry.content_confirmed, { "market.rights.animations": 1, "market.rights.art": 2 });
+});
+
+test("first-party content: a malformed map in first-party.json is a warning, the policy loads, and that release waits", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  for (const bad of [{}, { "market.rights.animations": 0 }, ["market.rights.animations"]]) {
+    const root = tmpdir();
+    fs.writeFileSync(path.join(root, "first-party.json"), JSON.stringify({ ...firstParty, pins: [{ ...pin, content_confirmed: bad }] }));
+    const warnings = [];
+    const policy = loadPolicy(root, { warn: (m) => warnings.push(m) });
+    assert.equal(warnings.length >= 1, true, JSON.stringify(bad));
+    const { c } = await firstPartyRun({ zip, pins: policy.firstParty.pins });
+    assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.ok(!codes(c).includes("E_PIN_MISMATCH"), "the pin itself still binds the bytes");
+  }
+});
+
+test("first-party content: a pin with no content_confirmed leaves the parts unconfirmed, as before", async () => {
+  const { c } = await peakContent();
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  assert.deepEqual(c.parts.map((p) => p.kind), ["animations"], "the result door still gets the parts");
+});
+
+test("first-party content: a map that misses a kind of the zip, or names another kind's text, still waits", async () => {
+  for (const map of [ANIMATIONS_MAP, { "market.rights.art": 1 }, { "market.rights.audio": 1, "market.rights.character": 1 }]) {
+    const { c } = await peakContent({ kinds: ["animations", "art"], map });
+    assert.equal(c.verdict, "wait", `${JSON.stringify(map)}: ${JSON.stringify(c.findings)}`);
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.equal(c.entry, undefined);
+  }
+  const { c } = await peakContent({ map: { "market.rights.art": 1 } });
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"), "an animations part is not covered by the art text");
+});
+
+test("first-party content: an unpinned release stays held, and its parts stay unconfirmed", async () => {
+  const { c } = await peakContent({ map: ANIMATIONS_MAP, pinned: false });
+  assert.ok(codes(c).includes("H_FIRST_PARTY_UNPINNED"));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  // require_pin false is no pin row, and speaks for nothing
+  const open = await peakContent({ map: ANIMATIONS_MAP, pinned: false, requirePin: false });
+  assert.equal(open.c.verdict, "wait", JSON.stringify(open.c.findings));
+  assert.ok(codes(open.c).includes("W_CONTENT_UNCONFIRMED"));
+});
+
+test("first-party content: a pin the bytes disagree with is refused, and its map speaks for nothing", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const { c } = await firstPartyRun({ zip, pins: [{ ...pin, sha256: "0".repeat(64) }] });
+  assert.equal(c.verdict, "refuse", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("E_PIN_MISMATCH"));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"), "the map that would cover the part is the mismatched pin's");
+  assert.equal(c.entry, undefined);
+});
+
+test("first-party content: a pin of another release, or two rows for the same one, speak for nothing", async () => {
+  const one = await peakContent({ map: ANIMATIONS_MAP });
+  const other = await firstPartyRun({ zip: one.zip, pins: [{ ...one.pin, tag: "v1.0.1" }] });
+  assert.ok(codes(other.c).includes("H_FIRST_PARTY_UNPINNED") && codes(other.c).includes("W_CONTENT_UNCONFIRMED"), JSON.stringify(other.c.findings));
+  const twice = await firstPartyRun({ zip: one.zip, pins: [one.pin, { ...one.pin, content_confirmed: { "market.rights.animations": 2 } }] });
+  assert.ok(codes(twice.c).includes("W_CONTENT_UNCONFIRMED"), JSON.stringify(twice.c.findings));
+  assert.equal(twice.c.entry, undefined);
+});
+
+test("first-party content: a community release with a pin-like member anywhere is unaffected", async () => {
+  const zip = coverZip();
+  const forged = {
+    firstParty: { ...firstParty, pins: [...firstParty.pins, { repository_id: 900000001, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip), content_confirmed: { "market.rights.art": 1 } }] },
+    loaders,
+  };
+  const request = { ...REQUEST, content_confirmed: { "market.rights.art": 1 } };
+  const c = await run({ zip, policy: forged, request });
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  assert.equal(c.meta, undefined);
+});
+
+test("first-party content: a lease's confirmed[] is never read for a first-party release: only its pin states the rights", async () => {
+  const { zip } = await peakContent();
+  const confirmed = [{ path: "animations/run.glb", sha256: sha256(ANIMATION_GLB), text_id: "market.rights.animations", text_version: 4 }];
+  const pin = { repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) };
+  const repo = { id: 1409552680, full_name: "mihailinl/astra-peak", owner: { id: 193032699 }, private: false, visibility: "public", default_branch: "main" };
+  const c = await ingestRelease({
+    request: { repo_id: 1409552680, tag: "v1.0.0", confirmed },
+    policy: { firstParty: { ...firstParty, pins: [pin] }, loaders }, state: emptyState(), reserved,
+    deps: { github: fakeGithub({ zip, repo, release: { ...fixture("release.json"), tag_name: "v1.0.0" } }), gh: fakeGh({ sha: sha256(zip) }), probe: fakeProbe(), steam: fakeSteam(), workdir: tmpdir(), now: () => 1793448000 },
+  });
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.match(c.findings.find((f) => f.code === "W_CONTENT_UNCONFIRMED").message, /first-party\.json pins v1\.0\.0\/astra-gi\.zip with no content_confirmed/);
+  assert.equal(c.entry, undefined);
+});
+
+// ── first-party content, at accept time: the statement is read again against the policy of the day ──
+
+test("first-party content, accept: a statement withdrawn since ingest cannot list, and cannot ride a released hold", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  const now = 1793448000;
+  const policy = (...pins) => ({ ...firstParty, pins });
+  const { content_confirmed: _gone, ...bare } = pin;
+  const accept = (fp, candidate = c) => acceptCandidate(structuredClone(candidate), emptyState(), { reserved, now, firstParty: fp });
+
+  assert.equal(accept(policy(pin)).result, "listed", "the statement stands: listed");
+  const held = { ...structuredClone(c), verdict: "hold", findings: [{ code: "R_IDENTITY_CHANGED", message: "moved" }] };
+  const release = (fp) => acceptHeldCandidate(held, emptyState(), { reserved, now, releasedBy: "moderator", firstParty: fp, rebinding: true });
+  assert.equal(release(policy(pin)).result, "listed", "a hold released while the statement stands: listed");
+
+  const withdrawn = [
+    ["the map removed", policy(bare), /pins v1\.0\.0\/astra-gi\.zip with no content_confirmed/],
+    ["the pin gone", policy(), /has no pin for v1\.0\.0\/astra-gi\.zip/],
+    ["the pin of other bytes", policy({ ...pin, sha256: "0".repeat(64) }), /to other bytes/],
+    ["the map naming another text", policy({ ...pin, content_confirmed: { "market.rights.audio": 1 } }), /lacks market\.rights\.animations/],
+    ["the map emptied", policy({ ...pin, content_confirmed: {} }), /unusable content_confirmed/],
+    ["two pins for the release", policy(pin, { ...pin, content_confirmed: { "market.rights.animations": 2 } }), /has 2 pins/],
+  ];
+  for (const [what, fp, why] of withdrawn) {
+    for (const [path, r] of [["candidate", accept(fp)], ["released hold", release(fp)]]) {
+      assert.equal(r.result, "refused", `${what}, ${path}: ${JSON.stringify(r)}`);
+      assert.match(r.reason, /first-party and carries content parts, and first-party\.json no longer states their rights: it /);
+      assert.match(r.reason, why, `${what}, ${path}`);
+    }
+  }
+  assert.equal(accept(null).result, "refused", "no policy at all states nothing");
+});
+
+test("first-party content, accept: the statement listed is the pin's CURRENT one, never the version stored at ingest (1 -> 2)", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  assert.deepEqual(c.entry.content_confirmed, { "market.rights.animations": 1 });
+  const now = 1793448000;
+  const updated = { ...firstParty, pins: [{ ...pin, content_confirmed: { "market.rights.animations": 2, "market.rights.audio": 4 } }] };
+  const candidate = structuredClone(c);
+  const state = emptyState();
+  assert.equal(acceptCandidate(candidate, state, { reserved, now, firstParty: updated }).result, "listed");
+  assert.deepEqual(state.entries[0].entry.content_confirmed, { "market.rights.animations": 2 }, "the pin's version, and only the text of the kind present");
+  assert.deepEqual(candidate.entry.content_confirmed, { "market.rights.animations": 1 }, "the candidate document is not edited in place");
+  // a released hold takes the current statement too
+  const held = { ...structuredClone(c), verdict: "hold", findings: [{ code: "R_IDENTITY_CHANGED", message: "moved" }] };
+  const heldState = emptyState();
+  assert.equal(acceptHeldCandidate(held, heldState, { reserved, now, releasedBy: "moderator", firstParty: updated, rebinding: true }).result, "listed");
+  assert.deepEqual(heldState.entries[0].entry.content_confirmed, { "market.rights.animations": 2 });
+  // and the signer signs it
+  const cat = makeCatalogue();
+  const file = path.join(cat.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(file, "utf8"));
+  fp.pins.push(updated.pins[0]);
+  fs.writeFileSync(file, JSON.stringify(fp));
+  const r = cat.sign({ candidates: [{ ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: "lease-fpc-3" } }] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["listed"], JSON.stringify(r.accepted));
+  assert.deepEqual(cat.dist("games-index.json").signed.entries[0].content_confirmed, { "market.rights.animations": 2 });
+});
+
+test("first-party content, accept: only a first-party entry with content is held to the pin, and a community entry is not", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const now = 1793448000;
+  const noContent = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: false });
+  assert.equal(noContent.c.entry.content.length, 0);
+  assert.equal(acceptCandidate(structuredClone(noContent.c), emptyState(), { reserved, now, firstParty: { ...firstParty, pins: [{ ...pin, sha256: sha256(noContent.zip) }] } }).result, "listed", "no content: nothing to state");
+  // a COMMUNITY candidate with content is held to its own confirmation (its entry's content_confirmed), never to a pin
+  const community = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [COVER] } });
+  assert.equal(community.verdict, "accept", JSON.stringify(community.findings));
+  assert.equal(community.meta.first_party, false);
+  assert.equal(acceptCandidate(structuredClone(community), emptyState(), { reserved, now, firstParty: { ...firstParty, pins: [] } }).result, "listed");
+});
+
+test("first-party content, signer: a candidate is listed on the pin's statement of the day it is signed, and refused when the file no longer holds it", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const leased = (id) => ({ ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: id } });
+  for (const [id, map, result] of [["lease-fpc-1", ANIMATIONS_MAP, "listed"], ["lease-fpc-2", null, "refused"]]) {
+    const cat = makeCatalogue();
+    const file = path.join(cat.root, "first-party.json");
+    const fp = JSON.parse(fs.readFileSync(file, "utf8"));
+    fp.pins.push({ ...pin, ...(map ? { content_confirmed: map } : { content_confirmed: undefined }) });
+    fs.writeFileSync(file, JSON.stringify(fp));
+    const r = cat.sign({ candidates: [leased(id)] });
+    assert.deepEqual(r.accepted.map((a) => a.result), [result], JSON.stringify(r.accepted));
+    assert.deepEqual(cat.dist("games-index.json").signed.entries.map((e) => e.id), result === "listed" ? ["mihailinl/astra-peak"] : []);
+    if (result === "listed") assert.deepEqual(cat.dist("games-index.json").signed.entries[0].content_confirmed, ANIMATIONS_MAP);
+  }
+});
+
+test("first-party content: the gate takes a map only for every kind present, and says why when it does not", () => {
+  const part = (kind) => ({ path: `p/${kind}`, kind, sha256: "a".repeat(64) });
+  const ref = "v0.3.0/astra-gi.zip";
+  const covered = firstPartyRightsGate([part("animations")], ANIMATIONS_MAP, { ref });
+  assert.deepEqual(covered, { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP, reason: null });
+  assert.deepEqual(firstPartyRightsGate([part("animations"), part("animations")], { "market.rights.audio": 9, ...ANIMATIONS_MAP }).contentConfirmed, ANIMATIONS_MAP, "the map's other texts are left out");
+  assert.deepEqual(firstPartyRightsGate([], ANIMATIONS_MAP), { unconfirmed: [], contentConfirmed: null, reason: null }, "no parts, nothing to cover (rightsGate's own answer)");
+  const why = (content, map, o = { ref }) => {
+    const r = firstPartyRightsGate(content, map, o);
+    assert.deepEqual(r.unconfirmed, content);
+    assert.equal(r.contentConfirmed, null);
+    return r.reason;
+  };
+  assert.equal(why([part("animations")], null), `pins ${ref} with no content_confirmed`);
+  assert.equal(why([part("animations")], undefined, { ref, note: "has no pin for v0.3.0/astra-gi.zip" }), "has no pin for v0.3.0/astra-gi.zip", "the pin's own note wins when it gave no map");
+  assert.match(why([part("animations")], {}), /unusable content_confirmed \(names no rights text\)/);
+  assert.match(why([part("animations")], { "market.rights.animations": 0 }), /unusable content_confirmed .*version 0/);
+  assert.equal(why([part("animations"), part("audio")], ANIMATIONS_MAP), `pins ${ref} with a content_confirmed that lacks market.rights.audio`);
+  assert.equal(why([part("audio"), part("art"), part("art")], { "market.rights.character": 1 }), `pins ${ref} with a content_confirmed that lacks market.rights.art, market.rights.audio`);
+  for (const kind of ["", "terms", "command", "constructor", "__proto__", "toString", undefined]) {
+    assert.match(why([part(kind)], { ...ANIMATIONS_MAP, "market.terms.line": 1, "market.rights.command": 1 }), /whose zip has part kind .*which no rights text covers/, `kind ${JSON.stringify(kind)} has no rights text`);
+  }
+});
+
+test("firstPartyContentRights is the pin, then the gate: ingest, accept and promote ask the same thing", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const src = { repo_id: pin.repository_id, release_tag: pin.tag, asset: pin.asset, sha256: pin.sha256.toUpperCase() };
+  const content = [{ path: "animations/run.glb", kind: "animations", sha256: sha256(ANIMATION_GLB) }];
+  const ask = (...pins) => firstPartyContentRights({ firstParty: { ...firstParty, pins }, src, content });
+  assert.deepEqual(ask(pin), { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP, reason: null }, "a digest in capitals is the same digest");
+  assert.deepEqual(ask(pin).contentConfirmed, firstPartyRightsGate(content, pin.content_confirmed).contentConfirmed);
+  const { content_confirmed: _gone, ...bare } = pin;
+  const lapsed = { "no pin": [], "no map": [bare], "other bytes": [{ ...pin, sha256: "0".repeat(64) }], "two pins": [pin, pin], "another text": [{ ...pin, content_confirmed: { "market.rights.art": 1 } }] };
+  for (const [what, pins] of Object.entries(lapsed)) {
+    const r = ask(...pins);
+    assert.deepEqual(r.unconfirmed, content, what);
+    assert.equal(r.contentConfirmed, null, what);
+    assert.equal(typeof r.reason, "string", what);
+  }
+  assert.equal(firstPartyContentRights({ firstParty: null, src, content }).contentConfirmed, null, "no policy at all states nothing");
+  assert.ok(zip);
+});
+
+test("first-party content: the wait names first-party.json and what it lacks, never the site's release page", async () => {
+  const said = async (o) => {
+    const { c } = await peakContent(o);
+    const f = c.findings.filter((x) => x.code === "W_CONTENT_UNCONFIRMED");
+    assert.equal(f.length, 1, JSON.stringify(c.findings));
+    assert.doesNotMatch(f[0].message, /site|your rights confirmation/);
+    return f[0].message;
+  };
+  assert.equal(await said({}), "1 content part(s) wait for the team's rights statement: first-party.json pins v1.0.0/astra-gi.zip with no content_confirmed: animations/run.glb");
+  assert.match(await said({ kinds: ["animations", "art"], map: ANIMATIONS_MAP }), /^2 content part\(s\) wait for the team's rights statement: first-party\.json pins v1\.0\.0\/astra-gi\.zip with a content_confirmed that lacks market\.rights\.art: animations\/run\.glb, art\/cover\.png$/);
+  assert.match(await said({ map: ANIMATIONS_MAP, pinned: false }), /first-party\.json has no pin for v1\.0\.0\/astra-gi\.zip: /);
+  assert.match(await said({ map: { "market.rights.animations": 0 } }), /first-party\.json pins v1\.0\.0\/astra-gi\.zip with an unusable content_confirmed/);
+  // a community release still points the author at the site
+  const community = await run({ zip: coverZip() });
+  assert.match(community.findings.find((x) => x.code === "W_CONTENT_UNCONFIRMED").message, /wait for your rights confirmation on the site's release page: art\/cover\.png$/);
+});
+
 // the catalogue's status of a first-party release: [GitHub prerelease?, tag, version] → status
 const STATUS = [
   [true, "v1.0.0", "1.0.0", "listed"],
@@ -815,6 +1108,20 @@ test("rights gate: a confirmation covers a part only at the SAME path and the SA
   assert.ok(codes(otherSha).includes("W_CONTENT_UNCONFIRMED"));
   const otherPath = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [{ ...COVER, path: "art/other.png" }] } });
   assert.equal(otherPath.verdict, "wait");
+});
+
+test("rights gate: a confirmation covers a part only under the text of the part's own kind", async () => {
+  const wrong = async (text_id) => run({ zip: coverZip(), request: { ...REQUEST, confirmed: [{ ...COVER, text_id }] } });
+  for (const other of ["market.rights.animations", "market.rights.audio", "market.rights.character", "market.rights.command", "market.terms.line", "market.rights.artwork"]) {
+    const c = await wrong(other);
+    assert.equal(c.verdict, "wait", `${other}: ${JSON.stringify(c.findings)}`);
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.equal(c.entry, undefined);
+  }
+  // the right text beside a wrong one for the same file: the right one covers, and only it is recorded
+  const both = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [{ ...COVER, text_id: "market.rights.audio", text_version: 7 }, COVER] } });
+  assert.equal(both.verdict, "accept", JSON.stringify(both.findings));
+  assert.deepEqual(both.entry.content_confirmed, { "market.rights.art": 3 });
 });
 
 test("rights gate: full coverage lists the release with content_confirmed {text_id: text_version}, and no account", async () => {
