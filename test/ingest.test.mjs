@@ -17,7 +17,7 @@ import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
-import { emptyModeration } from "../lib/state.mjs";
+import { emptyModeration, loadPolicy } from "../lib/state.mjs";
 import { makeCatalogue, T0 } from "./catalogue.mjs";
 import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeGlb, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
 
@@ -669,6 +669,21 @@ test("first-party content: the entry records only the texts of the kinds present
   assert.deepEqual(c.entry.content_confirmed, ANIMATIONS_MAP, "no art, audio or character part: none of their texts");
   const art = await peakContent({ kinds: ["animations", "art"], map: wide });
   assert.deepEqual(art.c.entry.content_confirmed, { "market.rights.animations": 1, "market.rights.art": 2 });
+});
+
+test("first-party content: a malformed map in first-party.json is a warning, the policy loads, and that release waits", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  for (const bad of [{}, { "market.rights.animations": 0 }, ["market.rights.animations"]]) {
+    const root = tmpdir();
+    fs.writeFileSync(path.join(root, "first-party.json"), JSON.stringify({ ...firstParty, pins: [{ ...pin, content_confirmed: bad }] }));
+    const warnings = [];
+    const policy = loadPolicy(root, { warn: (m) => warnings.push(m) });
+    assert.equal(warnings.length >= 1, true, JSON.stringify(bad));
+    const { c } = await firstPartyRun({ zip, pins: policy.firstParty.pins });
+    assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.ok(!codes(c).includes("E_PIN_MISMATCH"), "the pin itself still binds the bytes");
+  }
 });
 
 test("first-party content: a pin with no content_confirmed leaves the parts unconfirmed, as before", async () => {

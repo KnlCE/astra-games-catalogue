@@ -95,7 +95,7 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   covered by `market.rights.<kind>`); the entry records only the texts of the
   kinds present, as for a community entry. A pin without the map, or one that
   misses a kind, leaves the parts waiting as for any release. A malformed map
-  ends the run.
+  is ignored with a warning (the release it pins waits); it never stops a run.
 
 **What it has not proven:** that anybody read the code. A release is listed
 the moment it passes, labelled **«Не проверено модераторами»**. A moderator may

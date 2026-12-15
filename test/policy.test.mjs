@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
-import { firstPartyProblems } from "../lib/provenance.mjs";
+import { checkedFirstParty, firstPartyProblems } from "../lib/provenance.mjs";
 import { RIGHTS_TEXT_OF_KIND, TEXT_ID, contentConfirmedProblems, rightsTextOfKind } from "../lib/rights.mjs";
 import { loadPolicy } from "../lib/state.mjs";
 import { ROOT, tmpdir } from "./helpers.mjs";
@@ -53,21 +53,60 @@ const MALFORMED = [
   ["one good id and one bad version", { "market.rights.animations": 1, "market.rights.art": 0 }],
 ];
 for (const [what, map] of MALFORMED) {
-  test(`loadPolicy refuses a pin whose content_confirmed is ${what}`, () => {
-    const root = rootWith([...firstParty.pins, { ...PIN, content_confirmed: map }]);
-    assert.throws(() => loadPolicy(root), /^Error: first-party\.json: pins\[\d+\] \(1409552539 v0\.3\.0\): content_confirmed /);
+  test(`loadPolicy warns and drops a pin's content_confirmed that is ${what}, and loads everything else`, () => {
+    const good = { ...PIN, tag: "v0.3.1", content_confirmed: { "market.rights.animations": 1 } };
+    const bad = { ...PIN, content_confirmed: map };
+    const root = rootWith([...firstParty.pins, good, bad]);
+    const warnings = [];
+    const policy = loadPolicy(root, { warn: (m) => warnings.push(m) });
+    assert.ok(warnings.length >= 1, "a warning, not a throw");
+    assert.match(warnings[0], /^first-party\.json: pins\[\d+\] \(1409552539 v0\.3\.0\): content_confirmed .*the member is ignored/);
+    assert.ok(warnings.every((w) => !w.includes("v0.3.1")), "the good row is not named");
+    const pins = policy.firstParty.pins;
+    assert.deepEqual(pins.at(-1), PIN, "the bad member is gone and the rest of the row stays");
+    assert.deepEqual(pins.at(-2), good, "another row's statement stays");
+    assert.deepEqual(pins.slice(0, -2), firstParty.pins, "no other row moves");
+    assert.deepEqual(policy.firstParty.repos, firstParty.repos);
+    assert.ok(policy.loaders && "excluded" in policy);
   });
 }
 
-test("loadPolicy names every pin with a malformed map, and a pin without the member is no problem", () => {
+test("loadPolicy still ends the run for a first-party.json it cannot read", () => {
+  const root = tmpdir();
+  fs.writeFileSync(path.join(root, "first-party.json"), "{ not json");
+  assert.throws(() => loadPolicy(root, { warn: () => {} }), SyntaxError);
+});
+
+test("loadPolicy: no warning for the committed file or a pin without the member, and the default warning is a GitHub annotation on stderr", () => {
+  const warnings = [];
+  loadPolicy(ROOT, { warn: (m) => warnings.push(m) });
+  loadPolicy(rootWith([...firstParty.pins, PIN]), { warn: (m) => warnings.push(m) });
+  assert.deepEqual(warnings, []);
+  const seen = [];
+  const original = console.warn;
+  console.warn = (m) => seen.push(m);
+  try {
+    loadPolicy(rootWith([{ ...PIN, content_confirmed: {} }]));
+  } finally {
+    console.warn = original;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /^::warning::first-party\.json: pins\[0\] /);
+});
+
+test("checkedFirstParty and firstPartyProblems name every bad pin, leave the document alone, and a pin without the member is no problem", () => {
   const pins = [{ ...PIN, tag: "v0.3.1" }, { ...PIN, tag: "v0.3.2", content_confirmed: {} }, { ...PIN, tag: "v0.3.3", content_confirmed: { "market.rights.art": 1 } }, { ...PIN, tag: "v0.3.4", content_confirmed: { x: 0 } }];
-  const problems = firstPartyProblems({ pins });
+  const doc = { schema: "x", pins };
+  const before = JSON.stringify(doc);
+  const problems = firstPartyProblems(doc);
   assert.equal(problems.length, 2, JSON.stringify(problems));
   assert.match(problems[0], /pins\[1\] .* v0\.3\.2.* names no rights text/);
   assert.match(problems[1], /pins\[3\] .* v0\.3\.4/);
-  assert.deepEqual(firstPartyProblems(null), []);
-  assert.deepEqual(firstPartyProblems({}), []);
-  assert.deepEqual(firstPartyProblems({ pins: "not a list" }), [], "the shape of pins[] is not this check's");
+  const checked = checkedFirstParty(doc);
+  assert.deepEqual(checked.firstParty.pins.map((p) => "content_confirmed" in p), [false, false, true, false]);
+  assert.equal(JSON.stringify(doc), before, "the loaded document is never edited in place");
+  assert.equal(checkedFirstParty(firstParty).firstParty, firstParty, "nothing wrong: the same document");
+  for (const none of [null, {}, { pins: "not a list" }]) assert.deepEqual(firstPartyProblems(none), [], "the shape of pins[] is not this check's");
 });
 
 test("contentConfirmedProblems takes exactly what games-index-v1's content_confirmed takes, non-empty", () => {
