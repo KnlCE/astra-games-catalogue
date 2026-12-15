@@ -1,5 +1,5 @@
 {
-  "$comment": "First-party game-integration repositories, by GitHub repository_id (stable across renames and transfers), and the digest-pin rule of dev/game-integrations-plan-merged.md §5.1 (c). Changing this file is a pull request to main; the catalogue never writes it.",
+  "$comment": "First-party game-integration repositories, by GitHub repository_id (stable across renames and transfers), and the digest-pin rule of dev/game-integrations-plan-merged.md §5.1 (c). Changing this file is a pull request to main; the catalogue never writes it. A pin row may carry content_confirmed, {text_id: text_version} such as {\"market.rights.animations\": 1}: the team's rights statement for the content parts of exactly the bytes the pin binds, honoured only when it names the rights text of every part kind the zip carries (market.rights.<kind>).",
   "schema": "astra.games.first-party/1",
   "publisher_account": "mihailinl",
   "owner_id": 193032699,

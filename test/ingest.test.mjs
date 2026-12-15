@@ -12,14 +12,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
-import { bindingTokenSha256, ingestRelease, parseRequest } from "../lib/ingest.mjs";
+import { bindingTokenSha256, firstPartyRightsGate, ingestRelease, parseRequest } from "../lib/ingest.mjs";
 import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
 import { emptyModeration } from "../lib/state.mjs";
 import { makeCatalogue, T0 } from "./catalogue.mjs";
-import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
+import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeGlb, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
 
 const reserved = loadReserved();
 const firstParty = JSON.parse(fs.readFileSync(path.join(ROOT, "first-party.json"), "utf8"));
@@ -36,10 +36,10 @@ function stagingZip(manifestText = fixtureText("astra-gi.toml")) {
   return makeZip({ "astra-gi.toml": manifestText, "BepInEx/plugins/Staging.dll": "not really a dll" });
 }
 
-async function run({ zip = stagingZip(), state = emptyState(), certificate = {}, gh = null, probe = null, github = null, request = REQUEST } = {}) {
+async function run({ zip = stagingZip(), state = emptyState(), certificate = {}, gh = null, probe = null, github = null, request = REQUEST, policy = { firstParty, loaders } } = {}) {
   return ingestRelease({
     request,
-    policy: { firstParty, loaders },
+    policy,
     state,
     reserved,
     deps: {
@@ -620,6 +620,137 @@ async function peakAt({ tag, version, prerelease, pinned = true, pin = null, req
   const pins = pinned ? [{ repository_id: 1409552680, tag, asset: "astra-gi.zip", sha256: pin ?? sha256(zip) }] : [];
   return { ...(await firstPartyRun({ zip, pins, prerelease, tag, requirePin })), zip };
 }
+
+// ── first-party content rights: the pin states them (first-party.json pins[].content_confirmed) ──
+//
+// A first-party release has no account, so its lease never carries confirmed[]
+// and no site page exists where anyone could confirm. The pin binds the exact
+// zip, so a pin row carrying `content_confirmed` is the team's statement for
+// those bytes' content parts.
+
+const ANIMATION_GLB = makeGlb({ extensions: { VRMC_vrm_animation: {} }, extensionsUsed: ["VRMC_vrm_animation"] });
+const ANIMATIONS_MAP = { "market.rights.animations": 1 };
+
+/** astra.peak at v1.0.0 with the content parts of `kinds` ("animations" and/or "art"), pinned (with `map` as the pin's content_confirmed) unless `pinned` is false. */
+async function peakContent({ kinds = ["animations"], map = null, pinned = true, ...rest } = {}) {
+  const parts = { animations: ["animations/run.glb", ANIMATION_GLB], art: ["art/cover.png", CONTENT_PNG] };
+  let manifest = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK");
+  const files = { "BepInEx/plugins/Staging.dll": Buffer.from("not really a dll") };
+  for (const kind of kinds) {
+    const [file, bytes] = parts[kind];
+    manifest += `\n[[integration.content]]\npath = "${file}"\nkind = "${kind}"\ntitle = "${kind}"\ncredit = "astra"\nlicence = "CC0-1.0"\n`;
+    files[file] = bytes;
+  }
+  const zip = makeZipBytes({ "astra-gi.toml": manifest, ...files });
+  const pin = { repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip), ...(map ? { content_confirmed: map } : {}) };
+  return { ...(await firstPartyRun({ zip, pins: pinned ? [pin] : [], ...rest })), zip, pin };
+}
+
+test("first-party content: a pinned release whose pin carries content_confirmed is listed with it, and asks nobody", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.ok(!codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.deepEqual(c.entry.content.map((p) => [p.path, p.kind]), [["animations/run.glb", "animations"]]);
+  assert.deepEqual(c.entry.content_confirmed, ANIMATIONS_MAP, "the pin's own map");
+  assert.notEqual(c.entry.content_confirmed, pin.content_confirmed, "a copy: the entry never aliases the policy");
+});
+
+test("first-party content: a pin that names every kind of the zip covers them all", async () => {
+  const both = { ...ANIMATIONS_MAP, "market.rights.art": 2 };
+  const { c } = await peakContent({ kinds: ["animations", "art"], map: both });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.deepEqual(c.entry.content_confirmed, both);
+});
+
+test("first-party content: a pin with no content_confirmed leaves the parts unconfirmed, as before", async () => {
+  const { c } = await peakContent();
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  assert.deepEqual(c.parts.map((p) => p.kind), ["animations"], "the result door still gets the parts");
+});
+
+test("first-party content: a map that misses a kind of the zip, or names another kind's text, still waits", async () => {
+  for (const map of [ANIMATIONS_MAP, { "market.rights.art": 1 }, { "market.rights.audio": 1, "market.rights.character": 1 }]) {
+    const { c } = await peakContent({ kinds: ["animations", "art"], map });
+    assert.equal(c.verdict, "wait", `${JSON.stringify(map)}: ${JSON.stringify(c.findings)}`);
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.equal(c.entry, undefined);
+  }
+  const { c } = await peakContent({ map: { "market.rights.art": 1 } });
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"), "an animations part is not covered by the art text");
+});
+
+test("first-party content: an unpinned release stays held, and its parts stay unconfirmed", async () => {
+  const { c } = await peakContent({ map: ANIMATIONS_MAP, pinned: false });
+  assert.ok(codes(c).includes("H_FIRST_PARTY_UNPINNED"));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  // require_pin false is no pin row, and speaks for nothing
+  const open = await peakContent({ map: ANIMATIONS_MAP, pinned: false, requirePin: false });
+  assert.equal(open.c.verdict, "wait", JSON.stringify(open.c.findings));
+  assert.ok(codes(open.c).includes("W_CONTENT_UNCONFIRMED"));
+});
+
+test("first-party content: a pin the bytes disagree with is refused, and its map speaks for nothing", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const { c } = await firstPartyRun({ zip, pins: [{ ...pin, sha256: "0".repeat(64) }] });
+  assert.equal(c.verdict, "refuse", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("E_PIN_MISMATCH"));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"), "the map that would cover the part is the mismatched pin's");
+  assert.equal(c.entry, undefined);
+});
+
+test("first-party content: a pin of another release, or two rows for the same one, speak for nothing", async () => {
+  const one = await peakContent({ map: ANIMATIONS_MAP });
+  const other = await firstPartyRun({ zip: one.zip, pins: [{ ...one.pin, tag: "v1.0.1" }] });
+  assert.ok(codes(other.c).includes("H_FIRST_PARTY_UNPINNED") && codes(other.c).includes("W_CONTENT_UNCONFIRMED"), JSON.stringify(other.c.findings));
+  const twice = await firstPartyRun({ zip: one.zip, pins: [one.pin, { ...one.pin, content_confirmed: { "market.rights.animations": 2 } }] });
+  assert.ok(codes(twice.c).includes("W_CONTENT_UNCONFIRMED"), JSON.stringify(twice.c.findings));
+  assert.equal(twice.c.entry, undefined);
+});
+
+test("first-party content: a community release with a pin-like member anywhere is unaffected", async () => {
+  const zip = coverZip();
+  const forged = {
+    firstParty: { ...firstParty, pins: [...firstParty.pins, { repository_id: 900000001, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip), content_confirmed: { "market.rights.art": 1 } }] },
+    loaders,
+  };
+  const request = { ...REQUEST, content_confirmed: { "market.rights.art": 1 } };
+  const c = await run({ zip, policy: forged, request });
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+  assert.equal(c.entry, undefined);
+  assert.equal(c.meta, undefined);
+});
+
+test("first-party content: a lease that confirms the parts still lists a first-party release whose pin does not", async () => {
+  const { zip } = await peakContent();
+  const sha = sha256(ANIMATION_GLB);
+  const confirmed = [{ path: "animations/run.glb", sha256: sha, text_id: "market.rights.animations", text_version: 4 }];
+  const pin = { repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) };
+  const repo = { id: 1409552680, full_name: "mihailinl/astra-peak", owner: { id: 193032699 }, private: false, visibility: "public", default_branch: "main" };
+  const c = await ingestRelease({
+    request: { repo_id: 1409552680, tag: "v1.0.0", confirmed },
+    policy: { firstParty: { ...firstParty, pins: [pin] }, loaders }, state: emptyState(), reserved,
+    deps: { github: fakeGithub({ zip, repo, release: { ...fixture("release.json"), tag_name: "v1.0.0" } }), gh: fakeGh({ sha: sha256(zip) }), probe: fakeProbe(), steam: fakeSteam(), workdir: tmpdir(), now: () => 1793448000 },
+  });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  assert.deepEqual(c.entry.content_confirmed, { "market.rights.animations": 4 }, "the lease's confirmation, as for every release");
+});
+
+test("first-party content: the gate takes a map only for every kind present, and no kind that is not a text's", () => {
+  const part = (kind) => ({ path: `p/${kind}`, kind, sha256: "a".repeat(64) });
+  assert.deepEqual(firstPartyRightsGate([part("animations")], ANIMATIONS_MAP), { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP });
+  assert.equal(firstPartyRightsGate([], ANIMATIONS_MAP), null, "no parts, nothing to cover (rightsGate's own answer stands)");
+  assert.equal(firstPartyRightsGate([part("animations")], null), null);
+  assert.equal(firstPartyRightsGate([part("animations")], {}), null);
+  assert.equal(firstPartyRightsGate([part("animations")], { "market.rights.animations": 0 }), null, "a map that is not a pin's is no cover");
+  assert.equal(firstPartyRightsGate([part("animations"), part("audio")], ANIMATIONS_MAP), null);
+  for (const kind of ["", "terms", "command", "constructor", "__proto__", "toString", undefined]) {
+    assert.equal(firstPartyRightsGate([part(kind)], { ...ANIMATIONS_MAP, "market.terms.line": 1, "market.rights.command": 1 }), null, `kind ${JSON.stringify(kind)} has no rights text`);
+  }
+});
 
 // the catalogue's status of a first-party release: [GitHub prerelease?, tag, version] → status
 const STATUS = [
