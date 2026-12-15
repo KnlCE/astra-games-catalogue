@@ -12,7 +12,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { CODES } from "../lib/codes.mjs";
-import { engineCodeFindings, descriptorCodes, manifestFindings, skeleton, entryIdFor, tagNamesVersion } from "../lib/rules.mjs";
+import { engineCodeFindings, descriptorCodes, manifestFindings, skeleton, entryIdFor, tagIsPlainRelease, tagNamesVersion } from "../lib/rules.mjs";
 import { loadReserved, readTomlFile, validateMany } from "../lib/schemas.mjs";
 import { VENDOR } from "../lib/vendored.mjs";
 
@@ -153,6 +153,45 @@ for (const [tag, version] of TAG_NAMES) {
 for (const [tag, version, why] of TAG_DOES_NOT_NAME) {
   test(`tag ${JSON.stringify(tag)} does not name version ${JSON.stringify(version)}: ${why}`, () => {
     assert.equal(tagNamesVersion(tag, version), false);
+  });
+}
+
+// What is a plain release (no semver pre-release suffix) is read from the version the tag names
+const PLAIN = [
+  ["v0.3.2", "0.3.2"],
+  ["0.3.2", "0.3.2"],
+  ["il2cpp-v0.8.1", "0.8.1"],
+  ["gta3-v0.3.1", "0.3.1"],
+  ["v10.20.30", "10.20.30"],
+  ["v1.0.0+build.5", "1.0.0+build.5"],
+];
+const NOT_PLAIN = [
+  ["v1.2.3-rc.1", "1.2.3-rc.1", "a release candidate"],
+  ["v0.4.0-beta.2", "0.4.0-beta.2", "a beta"],
+  ["v0.1.0-discovery", "0.1.0-discovery", "any suffix, not only rc and beta"],
+  ["v1.0.0-0", "1.0.0-0", "a numeric suffix"],
+  ["il2cpp-v0.8.1-rc.1", "0.8.1-rc.1", "a prefixed tag with a suffix"],
+  ["gta3-v0.3.1-alpha", "0.3.1-alpha", "a prefixed tag with a suffix"],
+  ["v1.0.0-rc.1+build.5", "1.0.0-rc.1+build.5", "a suffix before build metadata"],
+  ["v0.1.0-v1.2.3", "0.1.0-v1.2.3", "a suffix that looks like a prefixed tag: the manifest version decides"],
+  ["v1.2.3", "1.2.4", "a tag that does not name the version proves nothing"],
+  ["release", "1.2.3", "a tag with no version in it"],
+  ["v1.2", "1.2", "a version that is no semver"],
+  ["v1", "1", "a version that is no semver"],
+  ["v01.2.3", "01.2.3", "a version that is no semver (leading zero)"],
+  [null, "1.2.3", "no tag"],
+  ["v1.2.3", undefined, "no version"],
+];
+
+for (const [tag, version] of PLAIN) {
+  test(`tag ${tag} of version ${version} is a plain release`, () => {
+    assert.equal(tagIsPlainRelease(tag, version), true);
+  });
+}
+
+for (const [tag, version, why] of NOT_PLAIN) {
+  test(`tag ${JSON.stringify(tag)} of version ${JSON.stringify(version)} is not a plain release: ${why}`, () => {
+    assert.equal(tagIsPlainRelease(tag, version), false);
   });
 }
 

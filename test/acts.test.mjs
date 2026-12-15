@@ -260,22 +260,25 @@ test("promote against a data checkout without entries.json, or a state that does
   assert.deepEqual(tags(planFor(other)), [["v1.0.0", true]]);
 });
 
-test("sign refuses a compat_floor candidate that is stable, community, or whose entry is below the floor", () => {
+test("sign refuses a compat_floor candidate that is community, or whose entry is below the floor, or whose floor is no version; a first-party one is listed at once", () => {
   const c = makeCatalogue();
-  const stable = candidate({ ...FP, status: "listed" });
-  stable.meta.compat_floor = "0.2.8";
+  const plain = candidate({ ...FP, status: "listed" });
+  plain.meta.compat_floor = "0.2.8";
   const low = candidate({ ...FP, version: "1.1.0" });
   low.meta.compat_floor = "0.2.9";
   const odd = candidate({ ...FP, version: "1.2.0" });
   odd.meta.compat_floor = 8;
   const community = candidate({ slug: "floored", repo_id: 920000010, status: "prerelease" });
   community.meta.compat_floor = "0.2.8";
-  const r = c.sign({ candidates: [stable, low, odd, community] });
-  assert.deepEqual(r.accepted.map((a) => a.result), ["refused", "refused", "refused", "refused"], JSON.stringify(r.accepted));
-  assert.match(r.accepted[0].reason, /not a first-party prerelease: Astra 0\.2\.7 would install it/);
+  const communityListed = candidate({ slug: "floored-listed", repo_id: 920000011, status: "listed" });
+  communityListed.meta.compat_floor = "0.2.8";
+  const r = c.sign({ candidates: [plain, low, odd, community, communityListed] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["listed", "refused", "refused", "refused", "refused"], JSON.stringify(r.accepted));
   assert.match(r.accepted[1].reason, /needs Astra 0\.2\.9 and its entry says min_astra 0\.2\.8/);
   assert.match(r.accepted[2].reason, /compat_floor 8 is not a version/);
-  assert.match(r.accepted[3].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party prerelease/);
+  assert.match(r.accepted[3].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
+  assert.match(r.accepted[4].reason, /author\/floored-listed 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.id, e.meta.status, e.meta.compat_floor]), [["mihailinl/astra-peak", "listed", "0.2.8"]]);
 });
 
 test("promote.yml without the first-party App: the notice counts what the plan would have done, and nothing is applied", () => {
