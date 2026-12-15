@@ -799,6 +799,32 @@ test("first-party content, accept: a statement withdrawn since ingest cannot lis
   assert.equal(accept(null).result, "refused", "no policy at all states nothing");
 });
 
+test("first-party content, accept: the statement listed is the pin's CURRENT one, never the version stored at ingest (1 -> 2)", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  assert.deepEqual(c.entry.content_confirmed, { "market.rights.animations": 1 });
+  const now = 1793448000;
+  const updated = { ...firstParty, pins: [{ ...pin, content_confirmed: { "market.rights.animations": 2, "market.rights.audio": 4 } }] };
+  const candidate = structuredClone(c);
+  const state = emptyState();
+  assert.equal(acceptCandidate(candidate, state, { reserved, now, firstParty: updated }).result, "listed");
+  assert.deepEqual(state.entries[0].entry.content_confirmed, { "market.rights.animations": 2 }, "the pin's version, and only the text of the kind present");
+  assert.deepEqual(candidate.entry.content_confirmed, { "market.rights.animations": 1 }, "the candidate document is not edited in place");
+  // a released hold takes the current statement too
+  const held = { ...structuredClone(c), verdict: "hold", findings: [{ code: "R_IDENTITY_CHANGED", message: "moved" }] };
+  const heldState = emptyState();
+  assert.equal(acceptHeldCandidate(held, heldState, { reserved, now, releasedBy: "moderator", firstParty: updated, rebinding: true }).result, "listed");
+  assert.deepEqual(heldState.entries[0].entry.content_confirmed, { "market.rights.animations": 2 });
+  // and the signer signs it
+  const cat = makeCatalogue();
+  const file = path.join(cat.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(file, "utf8"));
+  fp.pins.push(updated.pins[0]);
+  fs.writeFileSync(file, JSON.stringify(fp));
+  const r = cat.sign({ candidates: [{ ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: "lease-fpc-3" } }] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["listed"], JSON.stringify(r.accepted));
+  assert.deepEqual(cat.dist("games-index.json").signed.entries[0].content_confirmed, { "market.rights.animations": 2 });
+});
+
 test("first-party content, accept: only a first-party entry with content is held to the pin, and a community entry is not", async () => {
   const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
   const now = 1793448000;

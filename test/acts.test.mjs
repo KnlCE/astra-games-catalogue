@@ -325,6 +325,69 @@ test("M_PROMOTE of a first-party release already listed on its pin is refused, a
   assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.0.0", "1.1.0-rc.1"], "the waiting one is promoted by the same run");
 });
 
+// ── M_PROMOTE of a first-party release with content parts: the pin's statement, read again, now ──
+
+const ANIM = "market.rights.animations";
+
+/** A first-party astra-peak 1.1.0-rc.1 awaiting M_PROMOTE with one animations part, its pin stating `{ANIM: 1}`. */
+function promotable() {
+  const c = makeCatalogue();
+  const x = candidate({ ...FP, version: "1.1.0-rc.1" });
+  x.entry.content = [{ path: "animations/run.glb", kind: "animations", title: "Run", credit: "astra", licence: "CC0-1.0", licence_source: "declared", sha256: "e".repeat(64) }];
+  x.entry.content_confirmed = { [ANIM]: 1 };
+  const pin = { repository_id: x.entry.source.repo_id, tag: x.entry.source.release_tag, asset: "astra-gi.zip", sha256: x.entry.source.sha256 };
+  const file = path.join(c.root, "first-party.json");
+  const base = JSON.parse(fs.readFileSync(file, "utf8"));
+  // the pins of the policy as it is NOW (the real file's, and these)
+  const pinsAre = (...rows) => fs.writeFileSync(file, JSON.stringify({ ...base, pins: [...base.pins, ...rows] }));
+  pinsAre({ ...pin, content_confirmed: { [ANIM]: 1 } });
+  const r = c.sign({ candidates: [x] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["prerelease"], JSON.stringify(r.accepted));
+  return { c, pin, pinsAre, promote: () => c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] }) };
+}
+
+test("M_PROMOTE of a first-party release with content lists it on the statement that stands", () => {
+  const { c, promote } = promotable();
+  assert.equal(promote().refusedActs.length, 0);
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => [e.version, e.content_confirmed]), [["1.1.0-rc.1", { [ANIM]: 1 }]]);
+});
+
+test("M_PROMOTE signs the pin's CURRENT version of the text, not the one stored when the release was accepted (1 -> 2)", () => {
+  const { c, pin, pinsAre, promote } = promotable();
+  assert.deepEqual(c.state("entries.json")[0].entry.content_confirmed, { [ANIM]: 1 });
+  pinsAre({ ...pin, content_confirmed: { [ANIM]: 2, "market.rights.audio": 5 } });
+  assert.equal(promote().refusedActs.length, 0);
+  assert.deepEqual(c.dist("games-index.json").signed.entries[0].content_confirmed, { [ANIM]: 2 }, "signed at 2, and only the texts of the kinds present");
+  assert.deepEqual(c.state("entries.json")[0].entry.content_confirmed, { [ANIM]: 2 });
+});
+
+test("M_PROMOTE is refused when the pin's statement has lapsed, and the release stays a prerelease", () => {
+  const lapsed = [
+    ["the map removed", (pin, pinsAre) => pinsAre({ ...pin, content_confirmed: undefined }), /pins v1\.1\.0-rc\.1\/astra-gi\.zip with no content_confirmed/],
+    ["the pin removed", (_pin, pinsAre) => pinsAre(), /has no pin for v1\.1\.0-rc\.1\/astra-gi\.zip/],
+    ["the pin of other bytes", (pin, pinsAre) => pinsAre({ ...pin, sha256: "0".repeat(64), content_confirmed: { [ANIM]: 1 } }), /to other bytes/],
+    ["two pins for the release", (pin, pinsAre) => pinsAre({ ...pin, content_confirmed: { [ANIM]: 1 } }, { ...pin, content_confirmed: { [ANIM]: 2 } }), /has 2 pins/],
+    ["the map naming another text", (pin, pinsAre) => pinsAre({ ...pin, content_confirmed: { "market.rights.art": 1 } }), /lacks market\.rights\.animations/],
+  ];
+  for (const [what, change, why] of lapsed) {
+    const { c, pin, pinsAre, promote } = promotable();
+    change(pin, pinsAre);
+    const r = promote();
+    assert.equal(r.refusedActs.length, 1, `${what}: ${JSON.stringify(r.refusedActs)}`);
+    assert.match(r.refusedActs[0].problems[0], /mihailinl\/astra-peak 1\.1\.0-rc\.1 is first-party and carries content parts, and first-party\.json no longer states their rights: it /, what);
+    assert.match(r.refusedActs[0].problems[0], why, what);
+    assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status]), [["1.1.0-rc.1", "prerelease"]], what);
+    assert.deepEqual(c.dist("games-index.json").signed.entries, [], `${what}: nothing listed`);
+  }
+});
+
+test("M_PROMOTE of a first-party release without content, or of a content-free one, needs no statement", () => {
+  const { c } = atOnceCatalogue({ waiting: [["1.1.0-rc.1", null]] });
+  const r = c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] });
+  assert.equal(r.refusedActs.length, 0, JSON.stringify(r.refusedActs));
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.1.0-rc.1"]);
+});
+
 // ── promote is never the reason Astra 0.2.7 gets a release nobody probed, or an older one as "latest" ──
 
 const DS = { account: "mihailinl", slug: "astra-in-death-stranding", repo_id: 1405082830, owner_id: 193032699, status: "listed", first_party: true };
