@@ -62,7 +62,17 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   `first-party.json` and the catalogue signs exactly those bytes. This is
   what Astra 0.2.7 already trusts through its compiled pins. A release held
   for a missing pin is admitted by the next sign or re-sign once its pin lands
-  with the same digest.
+  with the same digest. The pin is the review: a first-party release whose tag
+  has no semver pre-release suffix (`v0.3.2`, `il2cpp-v0.8.1`) is **listed**
+  as soon as a pin row matching its bytes exists (`require_pin: false` is not a
+  pin, and a moderator accepting an unpinned hold is not one either: such a
+  release is stored as a prerelease and waits for `M_PROMOTE`), although the first-party workflows publish every
+  release as a GitHub prerelease (so that Astra 0.2.7, which installs GitHub's
+  newest stable release, keeps the last stable one). A tag with a suffix
+  (`v1.2.3-rc.1`, `v0.4.0-beta.2`) that GitHub marks prerelease is stored as a
+  catalogue prerelease and waits for a moderator's `M_PROMOTE`. A community
+  release that GitHub marks prerelease is refused (`E_PRERELEASE`), plain tag
+  or not.
 - **Every release** passed `gi-probe` (the launcher's own manifest and
   descriptor parser: `gi-probe check`, plus `validate-descriptor` for a
   foundation that owns an engine code and `compat` for a first-party release
@@ -209,7 +219,10 @@ abandoned code moves only by a moderator act that cites its evidence.
    (`POST games/signed-wake`, no credential). A run with nothing to sign
    stops after `work`; `resign.yml` re-signs daily regardless.
 6. **Promote** (`promote.yml`) makes first-party GitHub releases match what
-   was signed.
+   was signed: a listed release becomes stable on GitHub, except one that
+   carries a `compat_floor` (Astra 0.2.7 cannot run it), which stays a GitHub
+   prerelease. A release the catalogue holds as a prerelease (a suffixed tag)
+   is not in the signed index and is never touched.
 
 The service's base URL is the repository variable `GAMES_SERVICE_URL`
 (default `https://api.minice.ai/plugins/v1`; `GAMES_SERVICE_AUDIENCE`
@@ -248,7 +261,7 @@ pulls every pending act, oldest first:
 | `M_ADOPT_ENGINE_CODE` | `code`, `successor_entry_id`, `evidence: {unanswered_reports: [≥1], descriptor_failure: {kind: probe\|reports, refs: [≥1]}, successor_probe: "pass", successor_installs_without_failure: ≥1}` |
 | `M_SET_UNMAINTAINED` | `entry_id`, `unmaintained`, `successor_entry_id` |
 | `M_SET_RECOMMENDED_FOUNDATION` | `code`, `entry_id` (or null) |
-| `M_PROMOTE` | `entry_id`, `version` of a first-party prerelease |
+| `M_PROMOTE` | `entry_id`, `version` of a first-party release the catalogue holds as a prerelease: its tag carries a semver pre-release suffix (`v1.2.3-rc.1`). A first-party release with a plain tag is listed on its pin and needs no promotion |
 | `M_RELEASE_HOLD` | `hold_id` (`<repo_id>@<tag>`), `decision: accept\|refuse` |
 | `M_LIFT` | `repo_id`, `versions`, `entry_id` (only when the row has one) and `lifts_at` (the row's `at`): the withdrawal row to lift; `kinds`: what it expects to remove, a non-empty array of distinct values out of `yank`, `delist`, `deprecate`, `revoke`; `reason_text` |
 

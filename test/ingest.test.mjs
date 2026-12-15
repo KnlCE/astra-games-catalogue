@@ -18,6 +18,7 @@ import { binaryProbe } from "../lib/probe.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
 import { emptyModeration } from "../lib/state.mjs";
+import { makeCatalogue, T0 } from "./catalogue.mjs";
 import { PIN_070, ROOT, fakeGh, fakeGithub, fakeProbe, fakeSteam, fixture, fixtureText, makeZip, makeZipBytes, seedLoaders, sha256, tmpdir } from "./helpers.mjs";
 
 const reserved = loadReserved();
@@ -557,17 +558,17 @@ test("first-party.json: every pin names a listed repository, a plain tag, astra-
 
 // ── first-party by digest pin (merged §5.1) ─────────────────────────────
 
-function firstPartyRun({ pins = [], zip = stagingZip(fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK")), prerelease = false, probe = fakeProbe(), state = emptyState() } = {}) {
+function firstPartyRun({ pins = [], zip = stagingZip(fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK")), prerelease = false, probe = fakeProbe(), state = emptyState(), tag = "v1.0.0", requirePin = true } = {}) {
   const repo = { id: 1409552680, full_name: "mihailinl/astra-peak", owner: { id: 193032699 }, private: false, visibility: "public", default_branch: "main" };
-  const policy = { firstParty: { ...firstParty, pins }, loaders };
+  const policy = { firstParty: { ...firstParty, pins, rule: { ...firstParty.rule, require_pin: requirePin } }, loaders };
   const gh = fakeGh({ sha: sha256(zip) });
   return ingestRelease({
-    request: { repo_id: 1409552680, tag: "v1.0.0" },
+    request: { repo_id: 1409552680, tag },
     policy,
     state,
     reserved,
     deps: {
-      github: fakeGithub({ zip, repo, release: { ...fixture("release.json"), prerelease } }),
+      github: fakeGithub({ zip, repo, release: { ...fixture("release.json"), prerelease, tag_name: tag } }),
       gh,
       probe,
       steam: fakeSteam(),
@@ -597,7 +598,7 @@ test("first-party: admitted by digest pin, with no attestation asked for", async
   assert.ok(!c.findings.some((f) => f.code === "E_RESERVED_ID"), "astra. ids are reserved FOR first-party");
 });
 
-test("first-party: no pin holds, a wrong pin refuses, and a prerelease waits for promotion", async () => {
+test("first-party: no pin holds, a wrong pin refuses, and a GitHub prerelease with a plain tag is listed on its pin", async () => {
   const none = (await firstPartyRun()).c;
   assert.equal(none.verdict, "hold");
   assert.ok(codes(none).includes("H_FIRST_PARTY_UNPINNED"));
@@ -606,7 +607,98 @@ test("first-party: no pin holds, a wrong pin refuses, and a prerelease waits for
   const zip0 = (await firstPartyRun()).zip;
   const pre = (await firstPartyRun({ prerelease: true, pins: [{ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip0) }] })).c;
   assert.equal(pre.verdict, "accept");
-  assert.equal(pre.meta.status, "prerelease");
+  assert.equal(pre.meta.status, "listed", "v1.0.0 has no pre-release suffix: GitHub's prerelease flag does not make the catalogue wait");
+});
+
+/**
+ * One first-party release of astra.peak at `tag`/`version` (the manifest names the version the tag names),
+ * pinned unless `pinned` is false. The pin is of the zip's own bytes.
+ */
+async function peakAt({ tag, version, prerelease, pinned = true, pin = null, requirePin = true }) {
+  const text = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK").replace('version = "1.0.0"', `version = "${version}"`);
+  const zip = stagingZip(text);
+  const pins = pinned ? [{ repository_id: 1409552680, tag, asset: "astra-gi.zip", sha256: pin ?? sha256(zip) }] : [];
+  return { ...(await firstPartyRun({ zip, pins, prerelease, tag, requirePin })), zip };
+}
+
+// the catalogue's status of a first-party release: [GitHub prerelease?, tag, version] → status
+const STATUS = [
+  [true, "v1.0.0", "1.0.0", "listed"],
+  [true, "v0.3.2", "0.3.2", "listed"],
+  [true, "il2cpp-v0.8.1", "0.8.1", "listed"],
+  [true, "v1.0.0+build.5", "1.0.0+build.5", "listed"],
+  [true, "v1.2.3-rc.1", "1.2.3-rc.1", "prerelease"],
+  [true, "v0.4.0-beta.2", "0.4.0-beta.2", "prerelease"],
+  [true, "il2cpp-v0.8.1-rc.1", "0.8.1-rc.1", "prerelease"],
+  [true, "v0.1.0-discovery", "0.1.0-discovery", "prerelease"],
+  [true, "rc-v1.0.0", "1.0.0", "prerelease"],
+  [true, "beta-v1.0.0", "1.0.0", "prerelease"],
+  [true, "v0.3.2-rc.1-v0.3.2", "0.3.2", "prerelease"],
+  [true, "v0.1.0-v1.2.3", "1.2.3", "prerelease"],
+  [false, "v1.0.0", "1.0.0", "listed"],
+  [false, "v1.2.3-rc.1", "1.2.3-rc.1", "listed"],
+];
+for (const [gh, tag, version, status] of STATUS) {
+  test(`first-party ${tag}, ${gh ? "a GitHub prerelease" : "stable on GitHub"}: the catalogue's status is ${status}`, async () => {
+    const { c } = await peakAt({ tag, version, prerelease: gh });
+    assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+    assert.equal(c.meta.status, status);
+    assert.equal(c.meta.github_prerelease, gh);
+    assert.equal(c.meta.first_party, true);
+    assert.equal(c.entry.version, version);
+  });
+}
+
+test("first-party: a GitHub prerelease with a plain tag and no pin is held, never listed; the pin lists it, as listed", async () => {
+  const { c, zip } = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: true, pinned: false });
+  assert.equal(c.verdict, "hold");
+  assert.deepEqual(codes(c).filter((x) => /^(H|E|W)_/.test(x)), ["H_FIRST_PARTY_UNPINNED"], JSON.stringify(c.findings));
+  assert.equal(c.meta.status, "prerelease", "unpinned: ingest does not call it listed");
+  assert.equal(c.meta.github_prerelease, true, "GitHub's own flag travels with the candidate, for accept to decide with the pin of that moment");
+  // the signer: held, not in the index
+  const cat = makeCatalogue();
+  const leased = { ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: "lease-fp-1" } };
+  const r = cat.sign({ candidates: [leased] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["held"], JSON.stringify(r));
+  assert.deepEqual(cat.dist("games-index.json").signed.entries, []);
+  assert.equal(cat.state("holds.json").length, 1);
+  // the pin lands with the same digest: the next run admits it, listed
+  const fpFile = path.join(cat.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  fp.pins.push({ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) });
+  fs.writeFileSync(fpFile, JSON.stringify(fp));
+  const r2 = cat.sign({ now: T0 + 10 });
+  assert.deepEqual(r2.pinnedHoldsAdmitted.map((a) => a.result), ["listed"]);
+  assert.deepEqual(cat.dist("games-index.json").signed.entries.map((e) => e.id), ["mihailinl/astra-peak"]);
+});
+
+test("first-party: require_pin false lets an unpinned release through the pin rule, but a GitHub prerelease with a plain tag is then NOT listed", async () => {
+  const open = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: true, pinned: false, requirePin: false });
+  assert.equal(open.c.verdict, "accept", JSON.stringify(open.c.findings));
+  assert.equal(open.c.meta.status, "prerelease", "no pin row is no review: the listing waits for M_PROMOTE");
+  const stable = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: false, pinned: false, requirePin: false });
+  assert.equal(stable.c.meta.status, "listed", "a release GitHub does not mark prerelease is listed as ever");
+});
+
+test("first-party: a pin of other bytes refuses a GitHub prerelease with a plain tag, and no pin holds a suffixed one too", async () => {
+  const wrong = (await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: true, pin: "0".repeat(64) })).c;
+  assert.equal(wrong.verdict, "refuse");
+  assert.ok(codes(wrong).includes("E_PIN_MISMATCH"));
+  assert.equal(wrong.entry, undefined);
+  const held = (await peakAt({ tag: "v1.2.3-rc.1", version: "1.2.3-rc.1", prerelease: true, pinned: false })).c;
+  assert.equal(held.verdict, "hold");
+  assert.ok(codes(held).includes("H_FIRST_PARTY_UNPINNED"));
+  assert.equal(held.meta.status, "prerelease");
+});
+
+test("a community prerelease is refused even with a plain tag: the first-party rule is not theirs", async () => {
+  const zip = stagingZip();
+  const release = { ...fixture("release.json"), prerelease: true };
+  assert.equal(release.tag_name, "v1.0.0");
+  const c = await run({ zip, github: fakeGithub({ zip, release }) });
+  assert.equal(c.verdict, "refuse");
+  assert.ok(codes(c).includes("E_PRERELEASE"));
+  assert.equal(c.entry, undefined);
 });
 
 test("a community id with the first-party prefix is reserved", async () => {
@@ -862,20 +954,28 @@ test("first-party: a 0.2.7 source of its own repository runs compat (R30); compa
 const NEWER = { code: "needs-newer-astra", step: 1, detail: "uses ${astra_pack_inbox}", params: { min_astra: "0.2.8", placeholder: "astra_pack_inbox", refused: "unknown-placeholder" } };
 
 /** PEAK 0.4.x's shape: a [[files]] rule into ${astra_pack_inbox}, and min_astra as given (null: none). */
-async function peakLike({ minAstra = "0.2.8", prerelease = true, findings = [NEWER] } = {}) {
+async function peakLike({ minAstra = "0.2.8", prerelease = true, findings = [NEWER], tag = "v1.0.0", version = "1.0.0" } = {}) {
   let text = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK");
-  if (minAstra !== null) text = text.replace('version = "1.0.0"\n', `version = "1.0.0"\nmin_astra = "${minAstra}"\n`);
+  if (minAstra !== null) text = text.replace('version = "1.0.0"\n', `version = "${version}"\nmin_astra = "${minAstra}"\n`);
+  else text = text.replace('version = "1.0.0"\n', `version = "${version}"\n`);
   text += '\n[[files]]\nfrom = "astra/packs/**"\nto = "${astra_pack_inbox}/"\n';
   const zip = makeZip({ "astra-gi.toml": text, "BepInEx/plugins/Staging.dll": "not really a dll", "astra/packs/hat.astrapack.txt": "x" });
-  const pins = [{ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) }];
-  return (await firstPartyRun({ zip, pins, prerelease, probe: fakeProbe({ compat: { findings } }) })).c;
+  const pins = [{ repository_id: 1409552680, tag, asset: "astra-gi.zip", sha256: sha256(zip) }];
+  return (await firstPartyRun({ zip, pins, prerelease, tag, probe: fakeProbe({ compat: { findings } }) })).c;
 }
 
-test("needs-newer-astra: a first-party prerelease declaring min_astra 0.2.8 is listed for 0.2.8+, marked never to be made stable", async () => {
+test("needs-newer-astra: a first-party GitHub prerelease declaring min_astra 0.2.8 is listed for 0.2.8+, marked never to be made stable", async () => {
   const c = await peakLike();
   assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
   assert.ok(!c.findings.some((f) => f.probe_code === "needs-newer-astra"), JSON.stringify(c.findings));
   assert.equal(c.entry.min_astra, "0.2.8");
+  assert.equal(c.meta.status, "listed", "a plain tag: the catalogue lists it, GitHub keeps it a prerelease (lib/promote.mjs reads the marker)");
+  assert.equal(c.meta.compat_floor, "0.2.8");
+});
+
+test("needs-newer-astra: the same release under a suffixed tag keeps the marker and waits for M_PROMOTE", async () => {
+  const c = await peakLike({ tag: "v1.0.0-rc.1", version: "1.0.0-rc.1" });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
   assert.equal(c.meta.status, "prerelease");
   assert.equal(c.meta.compat_floor, "0.2.8");
 });

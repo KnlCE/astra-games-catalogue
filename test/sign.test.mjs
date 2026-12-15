@@ -1073,6 +1073,107 @@ test("the pinned admission and an accepted M_RELEASE_HOLD write the same entry r
   assert.deepEqual(a.meta, b.meta);
 });
 
+// ── the catalogue's status of a first-party GitHub prerelease is decided when it is listed, by the pin of that moment ──
+
+const holdIdAt = (tag = "v9.9.9") => `1409552680@${tag}`;
+const entryRow = (c) => { const e = c.state("entries.json"); assert.equal(e.length, 1); return e[0]; };
+
+test("a moderator's M_RELEASE_HOLD accept of an UNPINNED plain-tag first-party GitHub prerelease lists it as a prerelease, not listed", () => {
+  const { c } = heldFirstParty({ github_prerelease: true });
+  c.sign({ acts: [act("M_RELEASE_HOLD", { hold_id: holdIdAt(), decision: "accept" }, T0 + 10)], now: T0 + 10 });
+  const row = entryRow(c);
+  assert.equal(row.meta.status, "prerelease", "H_FIRST_PARTY_UNPINNED lifted by a person is not a review of the bytes");
+  assert.equal(row.meta.github_prerelease, true);
+  assert.deepEqual(indexIds(c), []);
+  // M_PROMOTE is the moderator's next step, and lists it
+  c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "9.9.9" }, T0 + 20)], now: T0 + 20 });
+  assert.deepEqual(indexIds(c), ["mihailinl/astra-peak@9.9.9"]);
+});
+
+test("the same release is listed when the pin lands (the pinned admission re-derives the status), and not before", () => {
+  const { c, pin, sha } = heldFirstParty({ github_prerelease: true });
+  assert.deepEqual(c.sign({ now: T0 + 5 }).pinnedHoldsAdmitted, []);
+  pin(sha);
+  const r = c.sign({ now: T0 + 10 });
+  assert.deepEqual(r.pinnedHoldsAdmitted.map((a) => a.result), ["listed"]);
+  assert.equal(entryRow(c).meta.status, "listed");
+  assert.deepEqual(indexIds(c), ["mihailinl/astra-peak@9.9.9"]);
+});
+
+test("a pinned first-party GitHub prerelease with a suffixed tag is admitted as a prerelease; one GitHub marks stable is listed either way", () => {
+  const rc = heldFirstParty({ github_prerelease: true, version: "9.9.9-rc.1" });
+  rc.pin(rc.sha);
+  assert.deepEqual(rc.c.sign({ now: T0 + 10 }).pinnedHoldsAdmitted.map((a) => a.result), ["prerelease"]);
+  assert.deepEqual(indexIds(rc.c), []);
+  const stable = heldFirstParty({ github_prerelease: false });
+  stable.c.sign({ acts: [act("M_RELEASE_HOLD", { hold_id: holdIdAt(), decision: "accept" }, T0 + 10)], now: T0 + 10 });
+  assert.equal(entryRow(stable.c).meta.status, "listed", "stable on GitHub, accepted by a person: as ever");
+});
+
+test("require_pin false is not a pin: a plain-tag first-party GitHub prerelease with no pin row is stored as a prerelease", () => {
+  const c = makeCatalogue();
+  const fpFile = path.join(c.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  fp.rule.require_pin = false;
+  fs.writeFileSync(fpFile, JSON.stringify(fp));
+  const open = candidate({ ...FP_PEAK, version: "9.9.9", github_prerelease: true });
+  const r = c.sign({ candidates: [open] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["prerelease"], JSON.stringify(r.accepted));
+  assert.deepEqual(indexIds(c), []);
+  // the pin row is what lists it; a pin of other bytes is no pin
+  const c2 = makeCatalogue();
+  const fp2 = JSON.parse(fs.readFileSync(path.join(c2.root, "first-party.json"), "utf8"));
+  const cand = candidate({ ...FP_PEAK, version: "9.9.8", github_prerelease: true });
+  fp2.pins.push({ repository_id: 1409552680, tag: "v9.9.8", asset: "astra-gi.zip", sha256: "0".repeat(64) });
+  fs.writeFileSync(path.join(c2.root, "first-party.json"), JSON.stringify(fp2));
+  assert.deepEqual(c2.sign({ candidates: [cand] }).accepted.map((a) => a.result), ["prerelease"]);
+  fp2.pins[fp2.pins.length - 1].sha256 = cand.entry.source.sha256;
+  const c3 = makeCatalogue();
+  fs.writeFileSync(path.join(c3.root, "first-party.json"), JSON.stringify(fp2));
+  assert.deepEqual(c3.sign({ candidates: [cand] }).accepted.map((a) => a.result), ["listed"], "a pin that names these bytes lists it");
+});
+
+test("an OLD floored first-party hold (no github_prerelease, status prerelease) is held, then admitted once its pin lands, or by M_RELEASE_HOLD; an old one that was stable is refused", () => {
+  const old = { status: "prerelease", compat_floor: "0.2.8" };
+  const viaPin = heldFirstParty(old);
+  assert.equal(viaPin.held.meta.github_prerelease, undefined);
+  viaPin.pin(viaPin.sha);
+  const r = viaPin.c.sign({ now: T0 + 10 });
+  assert.deepEqual(r.pinnedHoldsAdmitted.map((a) => a.result), ["prerelease"], JSON.stringify(r.warnings));
+  assert.deepEqual(r.warnings, []);
+  assert.equal(viaPin.c.state("holds.json").length, 0);
+  const row = entryRow(viaPin.c);
+  assert.deepEqual([row.meta.status, row.meta.compat_floor, row.meta.github_prerelease], ["prerelease", "0.2.8", undefined]);
+  // a moderator's accept does not lose the hold to a refusal
+  const viaAct = heldFirstParty(old);
+  const out = viaAct.c.sign({ acts: [act("M_RELEASE_HOLD", { hold_id: holdIdAt(), decision: "accept" }, T0 + 10)], now: T0 + 10 });
+  assert.deepEqual(out.refusedActs ?? [], []);
+  assert.deepEqual([entryRow(viaAct.c).meta.status, entryRow(viaAct.c).meta.compat_floor], ["prerelease", "0.2.8"]);
+  assert.deepEqual(indexIds(viaAct.c), []);
+  // an old floored candidate that was stable (status listed) is refused, as a stable one reaches Astra 0.2.7
+  const c = makeCatalogue();
+  const stable = candidate({ ...FP_PEAK, version: "9.9.8", verdict: "hold", findings: UNPINNED, status: "listed", compat_floor: "0.2.8" });
+  const refused = c.sign({ candidates: [stable] });
+  assert.deepEqual(refused.accepted.map((a) => a.result), ["refused"]);
+  assert.match(refused.accepted[0].reason, /does not say it is a GitHub prerelease/);
+});
+
+test("accept decides the status itself: ingest's word does not list an unpinned release, and does not hold back a pinned one; a candidate without the flag keeps its status", () => {
+  const c = makeCatalogue();
+  const fpFile = path.join(c.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  const claimsListed = candidate({ ...FP_PEAK, version: "8.0.0", github_prerelease: true, status: "listed" });
+  const claimsPrerelease = candidate({ ...FP_PEAK, version: "8.1.0", github_prerelease: true, status: "prerelease" });
+  fp.pins.push({ repository_id: 1409552680, tag: "v8.1.0", asset: "astra-gi.zip", sha256: claimsPrerelease.entry.source.sha256 });
+  fs.writeFileSync(fpFile, JSON.stringify(fp));
+  const oldListed = candidate({ ...FP_PEAK, version: "8.2.0", status: "listed" });
+  const oldPrerelease = candidate({ ...FP_PEAK, version: "8.3.0", status: "prerelease" });
+  const r = c.sign({ candidates: [claimsListed, claimsPrerelease, oldListed, oldPrerelease] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["prerelease", "listed", "listed", "prerelease"], JSON.stringify(r.accepted));
+  const rows = c.state("entries.json");
+  assert.deepEqual(rows.map((e) => [e.entry.version, e.meta.status, e.meta.github_prerelease]), [["8.0.0", "prerelease", true], ["8.1.0", "listed", true], ["8.2.0", "listed", undefined], ["8.3.0", "prerelease", undefined]]);
+});
+
 // ── the pin must name THIS release; only the sole unpinned code is settled ──
 
 const seedHolds = (c, mutate) => {

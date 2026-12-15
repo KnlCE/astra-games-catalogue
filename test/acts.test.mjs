@@ -17,7 +17,7 @@ import { buildWithdrawnBody, INDEX_SCHEMA, LIFTS_MAX, verifyDocuments, withdrawn
 import { clientEntryId, entryKey, subjectKey } from "../lib/model.mjs";
 import { listProblemsIntroduced, tryAct, unsignable } from "../lib/pipeline.mjs";
 import { loadState } from "../lib/state.mjs";
-import { applyPlan, planReleases, readPromoteState, unconfiguredNotice } from "../lib/promote.mjs";
+import { applyPlan, planReleases, readPromoteState, releasesApi, unconfiguredNotice } from "../lib/promote.mjs";
 import { act, candidate, FOO_DESCRIPTOR, makeCatalogue, T0 } from "./catalogue.mjs";
 import { tmpdir } from "./helpers.mjs";
 
@@ -25,7 +25,9 @@ const GI = { slug: "peak-gi", repo_id: 920000001, account: "author" };
 const FOO = { slug: "foo", repo_id: 920000002, account: "first", owner_id: 800000002, kind: "foundation", engine: "foo-engine", descriptor: FOO_DESCRIPTOR, version: "0.1.0", manifest_id: "first.foo" };
 const SUCC = { slug: "foo-next", repo_id: 920000003, account: "second", owner_id: 800000003, kind: "foundation", engine: "foo-engine", version: "1.0.0", manifest_id: "second.foo-next" };
 const DEP = { slug: "built-on-foo", repo_id: 920000004, account: "third", owner_id: 800000004, foundation: { id: "first.foo", version: "0.1.0", engine: "foo-engine" } };
-const FP = { account: "mihailinl", slug: "astra-peak", repo_id: 1409552680, owner_id: 193032699, status: "prerelease", first_party: true };
+// astra-peak is a repository Astra 0.2.7 installs from, so promote wants compat to have run on it (lib/promote.mjs stateSays)
+// and GitHub marks every first-party release prerelease; v1.0.0 and the other versions here are unpinned unless a test pins them
+const FP = { account: "mihailinl", slug: "astra-peak", repo_id: 1409552680, owner_id: 193032699, status: "prerelease", first_party: true, probe: { ran: ["check", "compat"] }, github_prerelease: true };
 const HELD = { slug: "moved", repo_id: 920000005, account: "author", verdict: "hold", findings: [{ code: "R_IDENTITY_CHANGED", message: "transferred" }] };
 
 function seeded() {
@@ -238,6 +240,182 @@ test("promote puts a marked release somebody made stable by hand back to prerele
   assert.deepEqual(calls, [[8, false]], "a marked prerelease is left a prerelease");
 });
 
+// ── a first-party release listed at once (a pinned plain tag: lib/rules.mjs releaseStatus) and one still awaiting M_PROMOTE ──
+
+/**
+ * A catalogue whose first-party astra-peak has `listed` and `waiting` candidates signed, no M_PROMOTE. Every one is a GitHub
+ * prerelease with a pin in first-party.json; ingest's tag decides which are listed at once (a suffixed one waits).
+ * plan() is promote.yml's plan on the signed index.
+ */
+function atOnceCatalogue({ listed = [], waiting = [] }) {
+  const c = makeCatalogue();
+  const mk = (version, floor) => {
+    const x = candidate({ ...FP, version });
+    if (floor) x.meta.compat_floor = floor;
+    return x;
+  };
+  const candidates = [...listed, ...waiting].map(([v, f]) => mk(v, f));
+  const fpFile = path.join(c.root, "first-party.json");
+  const firstParty = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  for (const x of candidates) firstParty.pins.push({ repository_id: x.entry.source.repo_id, tag: x.entry.source.release_tag, asset: "astra-gi.zip", sha256: x.entry.source.sha256 });
+  fs.writeFileSync(fpFile, JSON.stringify(firstParty));
+  c.sign({ candidates });
+  const plan = (state = loadState(c.data)) => planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state });
+  return { c, plan };
+}
+
+/** A GitHub where every release is a prerelease, as the first-party workflows publish them; records what promote changes. */
+function githubOfPrereleases() {
+  const asked = [];
+  const changes = [];
+  return {
+    asked,
+    changes,
+    api: {
+      async getRelease(_r, tag) { asked.push(tag); return { id: asked.length, prerelease: true }; },
+      async setPrerelease(_r, id, v) { changes.push([id, v]); },
+    },
+  };
+}
+
+test("promote makes stable a first-party release the catalogue listed at once (no M_PROMOTE), unless a compat_floor says 0.2.7 cannot run it", async () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", "0.2.8"], ["1.1.0", null]] });
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor]), [["1.0.0", "listed", "0.2.8"], ["1.1.0", "listed", undefined]]);
+  const r = plan();
+  assert.deepEqual(tags(r), [["v1.0.0", true], ["v1.1.0", false]], "a floored one stays a GitHub prerelease; the unfloored one becomes stable, as every listed first-party release does");
+  assert.equal(r.plan[0].floor, "0.2.8");
+  const gh = githubOfPrereleases();
+  await applyPlan(r.plan, gh.api);
+  assert.deepEqual(gh.changes, [[2, false]], "only v1.1.0 is flipped, to stable");
+});
+
+test("promote never flips a release the catalogue holds as a prerelease (a suffixed tag awaiting M_PROMOTE), listed ones beside it still go", async () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", null]], waiting: [["1.1.0-rc.1", null], ["1.2.0-rc.1", "0.2.8"]] });
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status]), [["1.0.0", "listed"], ["1.1.0-rc.1", "prerelease"], ["1.2.0-rc.1", "prerelease"]]);
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.0.0"], "a catalogue prerelease is not in the signed index");
+  const r = plan();
+  assert.deepEqual(tags(r), [["v1.0.0", false]], "the plan has no row for either waiting release");
+  assert.deepEqual(r.held, []);
+  const gh = githubOfPrereleases();
+  await applyPlan(r.plan, gh.api);
+  assert.deepEqual(gh.asked, ["v1.0.0"], "GitHub is not even asked about the waiting releases");
+  assert.deepEqual(gh.changes, [[1, false]]);
+  // M_PROMOTE lists the unfloored one, and promote then treats it like any listed release
+  c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] });
+  assert.deepEqual(tags(plan()), [["v1.0.0", false], ["v1.1.0-rc.1", false]]);
+});
+
+test("promote holds back an index entry whose state row still says prerelease: a state out of step withholds, never promotes", () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", null]] });
+  assert.deepEqual(tags(plan()), [["v1.0.0", false]]);
+  const stale = loadState(c.data);
+  stale.entries[0].meta.status = "prerelease";
+  const r = plan(stale);
+  assert.deepEqual(tags(r), []);
+  assert.deepEqual(r.held.map((h) => [h.tag, h.floor, h.why]), [["v1.0.0", null, "the catalogue state holds this release as a prerelease, not listed"]]);
+  const revoke = { rows: [{ act: "revoke", repo_id: 1409552680, versions: "*" }] };
+  assert.deepEqual(tags(planReleases({ index: c.dist("games-index.json").signed, withdrawn: revoke, firstParty: JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8")), state: stale })), [["v1.0.0", true]], "a revoke still demotes");
+});
+
+test("M_PROMOTE of a first-party release already listed on its pin is refused, and says why no promotion is needed", () => {
+  const { c } = atOnceCatalogue({ listed: [["1.0.0", null]], waiting: [["1.1.0-rc.1", null]] });
+  const r = c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.0.0" }), act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] });
+  assert.equal(r.refusedActs.length, 1);
+  assert.match(r.refusedActs[0].problems[0], /mihailinl\/astra-peak 1\.0\.0 is listed, not a prerelease: a first-party release whose tag has no pre-release suffix is listed on its pin/);
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.0.0", "1.1.0-rc.1"], "the waiting one is promoted by the same run");
+});
+
+// ── promote is never the reason Astra 0.2.7 gets a release nobody probed, or an older one as "latest" ──
+
+const DS = { account: "mihailinl", slug: "astra-in-death-stranding", repo_id: 1405082830, owner_id: 193032699, status: "listed", first_party: true };
+const OTHER_REPO = 1430000001;
+
+test("promote withholds a release of a repository Astra 0.2.7 installs from when gi-probe compat never ran on it", async () => {
+  const c = makeCatalogue();
+  // death stranding's 0.2.7 sources are astra-gi-ds1.zip and astra-gi-ds2.zip: compat only runs for astra-gi.zip, so it never runs here
+  const none = candidate({ ...DS, version: "0.1.0" });
+  const checkOnly = candidate({ ...DS, version: "0.1.1", probe: { ran: ["check"] } });
+  const judged = candidate({ ...DS, version: "0.2.0", probe: { ran: ["check", "compat"] } });
+  // a first-party repository 0.2.7 installs nothing from needs no compat
+  const fpFile = path.join(c.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  fp.repos.push({ name: "mihailinl/astra-new", repository_id: OTHER_REPO, repository_owner_id: 193032699, release_workflow: true });
+  fs.writeFileSync(fpFile, JSON.stringify(fp));
+  const fresh = candidate({ account: "mihailinl", slug: "astra-new", repo_id: OTHER_REPO, owner_id: 193032699, first_party: true, status: "listed", probe: { ran: ["check"] } });
+  const r0 = c.sign({ candidates: [none, checkOnly, judged, fresh] });
+  assert.deepEqual(r0.accepted.map((a) => a.result), ["listed", "listed", "listed", "listed"], JSON.stringify(r0.accepted));
+  const r = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty: fp, state: loadState(c.data) });
+  assert.deepEqual(tags(r).sort(), [["v0.2.0", false], ["v1.0.0", false]], "the judged release and the repository 0.2.7 reads nothing from");
+  assert.deepEqual(r.held.map((h) => [h.tag, h.floor]).sort(), [["v0.1.0", null], ["v0.1.1", null]]);
+  assert.match(r.held[0].why, /gi-probe compat never ran on this release and Astra 0\.2\.7 installs from this repository/);
+  const gh = githubOfPrereleases();
+  await applyPlan(r.plan, gh.api);
+  assert.deepEqual(gh.asked.sort(), ["v0.2.0", "v1.0.0"], "GitHub is not asked about the unprobed ones, so nothing is changed on them");
+  // a revoke still demotes an unprobed one
+  const revoke = { rows: [{ act: "revoke", repo_id: 1405082830, versions: "0.1.0" }] };
+  const d = planReleases({ index: c.dist("games-index.json").signed, withdrawn: revoke, firstParty: fp, state: loadState(c.data) });
+  assert.deepEqual(d.plan.filter((p) => p.want_prerelease).map((p) => p.tag), ["v0.1.0"]);
+});
+
+test("promote makes a release GitHub's latest only when the index lists no higher version of the same entry", async () => {
+  const { plan } = atOnceCatalogue({ listed: [["1.0.0", null], ["1.1.0", null]] });
+  const r = plan();
+  assert.deepEqual(r.plan.map((p) => [p.tag, p.want_prerelease, p.make_latest]), [["v1.0.0", false, false], ["v1.1.0", false, true]], "the older hotfix is stable but never latest");
+  const calls = [];
+  const api = { async getRelease(_r, tag) { return { id: tag === "v1.0.0" ? 1 : 2, prerelease: true }; }, async setPrerelease(r_, id, v, latest) { calls.push([id, v, latest]); } };
+  await applyPlan(r.plan, api);
+  assert.deepEqual(calls, [[1, false, false], [2, false, true]]);
+  // a higher version that stays a prerelease (a floor) still keeps the older one from latest: promote withholds, never reaches
+  const floored = atOnceCatalogue({ listed: [["1.0.0", null], ["1.1.0", "0.2.8"]] }).plan();
+  assert.deepEqual(floored.plan.map((p) => [p.tag, p.want_prerelease, p.make_latest]), [["v1.0.0", false, false], ["v1.1.0", true, false]]);
+  // a demotion is never latest
+  const { c, plan: planOf } = atOnceCatalogue({ listed: [["1.0.0", null]] });
+  c.sign({ acts: [act("M_REVOKE", { repo_id: 1409552680, versions: "*", reason_code: "security" })] });
+  assert.deepEqual(planOf().plan.map((p) => [p.want_prerelease, p.make_latest]), [[true, false]]);
+});
+
+test("a release of a repository that is the 0.2.7 source of several entries is never made GitHub's latest, only stable", async () => {
+  const c = makeCatalogue();
+  // death stranding (astra.death-stranding and astra.death-stranding-2), bepinex (unity, unity-il2cpp), reshade and the GTA trilogy share one "latest" per repository
+  const fp = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
+  const shared = [[1405082830, "astra-in-death-stranding"], [1408152993, "astra-bepinex"], [1412685270, "astra-reshade"], [1427110216, "astra-gta-trilogy"]];
+  const judged = { ran: ["check", "compat"] };
+  const cands = shared.map(([repo_id, slug]) => candidate({ account: "mihailinl", slug, repo_id, owner_id: 193032699, first_party: true, status: "listed", probe: judged }));
+  const single = candidate({ ...FP, version: "1.0.0", status: "listed", github_prerelease: undefined });
+  const r0 = c.sign({ candidates: [...cands, single] });
+  assert.deepEqual(r0.accepted.map((a) => a.result), ["listed", "listed", "listed", "listed", "listed"], JSON.stringify(r0.accepted));
+  const r = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty: fp, state: loadState(c.data) });
+  assert.deepEqual(r.plan.map((p) => [p.repo_id, p.want_prerelease, p.make_latest]).sort(), [
+    [1405082830, false, false], [1408152993, false, false], [1409552680, false, true], [1412685270, false, false], [1427110216, false, false],
+  ], "stable for all of them; latest only for the repository that is one entry's source");
+  const gh = githubOfPrereleases();
+  const calls = [];
+  await applyPlan(r.plan, { getRelease: gh.api.getRelease, async setPrerelease(repo, _id, v, latest) { calls.push([repo, v, latest]); } });
+  assert.deepEqual(calls.sort(), [[1405082830, false, false], [1408152993, false, false], [1409552680, false, true], [1412685270, false, false], [1427110216, false, false]]);
+});
+
+test("the GitHub api sends the plan's make_latest and never decides it", async () => {
+  const sent = [];
+  const api = releasesApi({ token: "t", fetchImpl: async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200 }; } });
+  await api.setPrerelease(1, 2, false, true);
+  await api.setPrerelease(1, 2, false, false);
+  await api.setPrerelease(1, 2, false);
+  await api.setPrerelease(1, 2, true, true);
+  assert.deepEqual(sent, [
+    { prerelease: false, make_latest: "true" },
+    { prerelease: false, make_latest: "false" },
+    { prerelease: false, make_latest: "false" },
+    { prerelease: true, make_latest: "false" },
+  ]);
+  // applyPlan passes exactly the plan's decision
+  const got = [];
+  await applyPlan([{ repo: "a/b", repo_id: 1, tag: "v1", want_prerelease: false, make_latest: false }, { repo: "a/b", repo_id: 1, tag: "v2", want_prerelease: false }], {
+    async getRelease() { return { id: 5, prerelease: true }; },
+    async setPrerelease(...a) { got.push(a); },
+  });
+  assert.deepEqual(got, [[1, 5, false, false], [1, 5, false, false]], "a plan row with no make_latest is not latest");
+});
+
 test("promote against a data checkout without entries.json, or a state that does not read, makes nothing stable and still demotes", () => {
   const { c, planFor } = flooredCatalogue();
   const empty = readPromoteState(tmpdir("agc-nostate-"));
@@ -260,22 +438,40 @@ test("promote against a data checkout without entries.json, or a state that does
   assert.deepEqual(tags(planFor(other)), [["v1.0.0", true]]);
 });
 
-test("sign refuses a compat_floor candidate that is stable, community, or whose entry is below the floor", () => {
+test("sign refuses a compat_floor candidate that is community, not a GitHub prerelease (or an old one that was not), or whose entry is below the floor or whose floor is no version; a pinned first-party GitHub prerelease with one is listed at once", () => {
   const c = makeCatalogue();
-  const stable = candidate({ ...FP, status: "listed" });
-  stable.meta.compat_floor = "0.2.8";
+  const plain = candidate({ ...FP, status: "listed" });
+  plain.meta.compat_floor = "0.2.8";
+  const fpFile = path.join(c.root, "first-party.json");
+  const fp = JSON.parse(fs.readFileSync(fpFile, "utf8"));
+  fp.pins.push({ repository_id: FP.repo_id, tag: "v1.0.0", asset: "astra-gi.zip", sha256: plain.entry.source.sha256 });
+  fs.writeFileSync(fpFile, JSON.stringify(fp));
+  // from before the flag was recorded: no flag, and the status was GitHub's flag then
+  const noFlag = candidate({ ...FP, version: "1.3.0", status: "listed" });
+  delete noFlag.meta.github_prerelease;
+  noFlag.meta.compat_floor = "0.2.8";
+  const oldEvidence = candidate({ ...FP, version: "1.5.0", status: "prerelease" });
+  delete oldEvidence.meta.github_prerelease;
+  oldEvidence.meta.compat_floor = "0.2.8";
+  const stableOnGithub = candidate({ ...FP, version: "1.4.0", github_prerelease: false });
+  stableOnGithub.meta.compat_floor = "0.2.8";
   const low = candidate({ ...FP, version: "1.1.0" });
   low.meta.compat_floor = "0.2.9";
   const odd = candidate({ ...FP, version: "1.2.0" });
   odd.meta.compat_floor = 8;
-  const community = candidate({ slug: "floored", repo_id: 920000010, status: "prerelease" });
+  const community = candidate({ slug: "floored", repo_id: 920000010, status: "prerelease", github_prerelease: true });
   community.meta.compat_floor = "0.2.8";
-  const r = c.sign({ candidates: [stable, low, odd, community] });
-  assert.deepEqual(r.accepted.map((a) => a.result), ["refused", "refused", "refused", "refused"], JSON.stringify(r.accepted));
-  assert.match(r.accepted[0].reason, /not a first-party prerelease: Astra 0\.2\.7 would install it/);
-  assert.match(r.accepted[1].reason, /needs Astra 0\.2\.9 and its entry says min_astra 0\.2\.8/);
-  assert.match(r.accepted[2].reason, /compat_floor 8 is not a version/);
-  assert.match(r.accepted[3].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party prerelease/);
+  const communityListed = candidate({ slug: "floored-listed", repo_id: 920000011, status: "listed", github_prerelease: true });
+  communityListed.meta.compat_floor = "0.2.8";
+  const r = c.sign({ candidates: [plain, noFlag, stableOnGithub, low, odd, community, communityListed, oldEvidence] });
+  assert.deepEqual(r.accepted.map((a) => a.result), ["listed", "refused", "refused", "refused", "refused", "refused", "refused", "prerelease"], JSON.stringify(r.accepted));
+  assert.match(r.accepted[1].reason, /mihailinl\/astra-peak 1\.3\.0 needs Astra 0\.2\.8 and the candidate does not say it is a GitHub prerelease/);
+  assert.match(r.accepted[2].reason, /mihailinl\/astra-peak 1\.4\.0 needs Astra 0\.2\.8 and the candidate does not say it is a GitHub prerelease/);
+  assert.match(r.accepted[3].reason, /needs Astra 0\.2\.9 and its entry says min_astra 0\.2\.8/);
+  assert.match(r.accepted[4].reason, /compat_floor 8 is not a version/);
+  assert.match(r.accepted[5].reason, /author\/floored 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
+  assert.match(r.accepted[6].reason, /author\/floored-listed 1\.0\.0 needs Astra 0\.2\.8 and is not a first-party release/);
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor, e.meta.github_prerelease]), [["1.0.0", "listed", "0.2.8", true], ["1.5.0", "prerelease", "0.2.8", undefined]], "an old candidate's \"prerelease\" is its evidence, and it keeps its status");
 });
 
 test("promote.yml without the first-party App: the notice counts what the plan would have done, and nothing is applied", () => {
