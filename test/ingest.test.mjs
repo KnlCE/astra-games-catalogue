@@ -12,9 +12,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
-import { bindingTokenSha256, firstPartyRightsGate, ingestRelease, parseRequest } from "../lib/ingest.mjs";
+import { bindingTokenSha256, ingestRelease, parseRequest } from "../lib/ingest.mjs";
 import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
+import { firstPartyRightsGate } from "../lib/rights.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
 import { emptyModeration, loadPolicy } from "../lib/state.mjs";
@@ -763,18 +764,45 @@ test("first-party content: a lease that confirms the parts still lists a first-p
   assert.deepEqual(c.entry.content_confirmed, { "market.rights.animations": 4 }, "the lease's confirmation, as for every release");
 });
 
-test("first-party content: the gate takes a map only for every kind present, and no kind that is not a text's", () => {
+test("first-party content: the gate takes a map only for every kind present, and says why when it does not", () => {
   const part = (kind) => ({ path: `p/${kind}`, kind, sha256: "a".repeat(64) });
-  assert.deepEqual(firstPartyRightsGate([part("animations")], ANIMATIONS_MAP), { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP });
+  const ref = "v0.3.0/astra-gi.zip";
+  const covered = firstPartyRightsGate([part("animations")], ANIMATIONS_MAP, { ref });
+  assert.deepEqual(covered, { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP, reason: null });
   assert.deepEqual(firstPartyRightsGate([part("animations"), part("animations")], { "market.rights.audio": 9, ...ANIMATIONS_MAP }).contentConfirmed, ANIMATIONS_MAP, "the map's other texts are left out");
-  assert.equal(firstPartyRightsGate([], ANIMATIONS_MAP), null, "no parts, nothing to cover (rightsGate's own answer stands)");
-  assert.equal(firstPartyRightsGate([part("animations")], null), null);
-  assert.equal(firstPartyRightsGate([part("animations")], {}), null);
-  assert.equal(firstPartyRightsGate([part("animations")], { "market.rights.animations": 0 }), null, "a map that is not a pin's is no cover");
-  assert.equal(firstPartyRightsGate([part("animations"), part("audio")], ANIMATIONS_MAP), null);
+  assert.deepEqual(firstPartyRightsGate([], ANIMATIONS_MAP), { unconfirmed: [], contentConfirmed: null, reason: null }, "no parts, nothing to cover (rightsGate's own answer)");
+  const why = (content, map, o = { ref }) => {
+    const r = firstPartyRightsGate(content, map, o);
+    assert.deepEqual(r.unconfirmed, content);
+    assert.equal(r.contentConfirmed, null);
+    return r.reason;
+  };
+  assert.equal(why([part("animations")], null), `pins ${ref} with no content_confirmed`);
+  assert.equal(why([part("animations")], undefined, { ref, note: "has no pin for v0.3.0/astra-gi.zip" }), "has no pin for v0.3.0/astra-gi.zip", "the pin's own note wins when it gave no map");
+  assert.match(why([part("animations")], {}), /unusable content_confirmed \(names no rights text\)/);
+  assert.match(why([part("animations")], { "market.rights.animations": 0 }), /unusable content_confirmed .*version 0/);
+  assert.equal(why([part("animations"), part("audio")], ANIMATIONS_MAP), `pins ${ref} with a content_confirmed that lacks market.rights.audio`);
+  assert.equal(why([part("audio"), part("art"), part("art")], { "market.rights.character": 1 }), `pins ${ref} with a content_confirmed that lacks market.rights.art, market.rights.audio`);
   for (const kind of ["", "terms", "command", "constructor", "__proto__", "toString", undefined]) {
-    assert.equal(firstPartyRightsGate([part(kind)], { ...ANIMATIONS_MAP, "market.terms.line": 1, "market.rights.command": 1 }), null, `kind ${JSON.stringify(kind)} has no rights text`);
+    assert.match(why([part(kind)], { ...ANIMATIONS_MAP, "market.terms.line": 1, "market.rights.command": 1 }), /whose zip has part kind .*which no rights text covers/, `kind ${JSON.stringify(kind)} has no rights text`);
   }
+});
+
+test("first-party content: the wait names first-party.json and what it lacks, never the site's release page", async () => {
+  const said = async (o) => {
+    const { c } = await peakContent(o);
+    const f = c.findings.filter((x) => x.code === "W_CONTENT_UNCONFIRMED");
+    assert.equal(f.length, 1, JSON.stringify(c.findings));
+    assert.doesNotMatch(f[0].message, /site|your rights confirmation/);
+    return f[0].message;
+  };
+  assert.equal(await said({}), "1 content part(s) wait for the team's rights statement: first-party.json pins v1.0.0/astra-gi.zip with no content_confirmed: animations/run.glb");
+  assert.match(await said({ kinds: ["animations", "art"], map: ANIMATIONS_MAP }), /^2 content part\(s\) wait for the team's rights statement: first-party\.json pins v1\.0\.0\/astra-gi\.zip with a content_confirmed that lacks market\.rights\.art: animations\/run\.glb, art\/cover\.png$/);
+  assert.match(await said({ map: ANIMATIONS_MAP, pinned: false }), /first-party\.json has no pin for v1\.0\.0\/astra-gi\.zip: /);
+  assert.match(await said({ map: { "market.rights.animations": 0 } }), /first-party\.json pins v1\.0\.0\/astra-gi\.zip with an unusable content_confirmed/);
+  // a community release still points the author at the site
+  const community = await run({ zip: coverZip() });
+  assert.match(community.findings.find((x) => x.code === "W_CONTENT_UNCONFIRMED").message, /wait for your rights confirmation on the site's release page: art\/cover\.png$/);
 });
 
 // the catalogue's status of a first-party release: [GitHub prerelease?, tag, version] → status
