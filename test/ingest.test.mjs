@@ -1064,6 +1064,20 @@ test("rights gate: a confirmation covers a part only at the SAME path and the SA
   assert.equal(otherPath.verdict, "wait");
 });
 
+test("rights gate: a confirmation covers a part only under the text of the part's own kind", async () => {
+  const wrong = async (text_id) => run({ zip: coverZip(), request: { ...REQUEST, confirmed: [{ ...COVER, text_id }] } });
+  for (const other of ["market.rights.animations", "market.rights.audio", "market.rights.character", "market.rights.command", "market.terms.line", "market.rights.artwork"]) {
+    const c = await wrong(other);
+    assert.equal(c.verdict, "wait", `${other}: ${JSON.stringify(c.findings)}`);
+    assert.ok(codes(c).includes("W_CONTENT_UNCONFIRMED"));
+    assert.equal(c.entry, undefined);
+  }
+  // the right text beside a wrong one for the same file: the right one covers, and only it is recorded
+  const both = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [{ ...COVER, text_id: "market.rights.audio", text_version: 7 }, COVER] } });
+  assert.equal(both.verdict, "accept", JSON.stringify(both.findings));
+  assert.deepEqual(both.entry.content_confirmed, { "market.rights.art": 3 });
+});
+
 test("rights gate: full coverage lists the release with content_confirmed {text_id: text_version}, and no account", async () => {
   const c = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [COVER, { path: "art/gone.png", sha256: "b".repeat(64), text_id: "market.rights.audio", text_version: 2 }] } });
   assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
