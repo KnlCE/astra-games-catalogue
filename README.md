@@ -89,7 +89,9 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   the plugins service. A first-party release has no author to ask, so its pin
   row in `first-party.json` may carry `content_confirmed`, a map
   `{text_id: text_version}` (`{"market.rights.animations": 1}`): the merged pin
-  pull request is the team's rights statement for exactly the bytes it pins. It
+  pull request is the team's rights statement for exactly the bytes it pins,
+  read again when the release is listed, so a statement withdrawn since ingest
+  lists nothing, a released hold included. It
   covers the content parts only when it names the rights text of every part
   kind the zip carries (`animations`, `character`, `art` and `audio` are each
   covered by `market.rights.<kind>`); the entry records only the texts of the

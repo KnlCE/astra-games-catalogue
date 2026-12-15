@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
+import { acceptCandidate, acceptHeldCandidate } from "../lib/accept.mjs";
 import { bindingTokenSha256, ingestRelease, parseRequest } from "../lib/ingest.mjs";
 import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
@@ -749,10 +750,9 @@ test("first-party content: a community release with a pin-like member anywhere i
   assert.equal(c.meta, undefined);
 });
 
-test("first-party content: a lease that confirms the parts still lists a first-party release whose pin does not", async () => {
+test("first-party content: a lease's confirmed[] is never read for a first-party release: only its pin states the rights", async () => {
   const { zip } = await peakContent();
-  const sha = sha256(ANIMATION_GLB);
-  const confirmed = [{ path: "animations/run.glb", sha256: sha, text_id: "market.rights.animations", text_version: 4 }];
+  const confirmed = [{ path: "animations/run.glb", sha256: sha256(ANIMATION_GLB), text_id: "market.rights.animations", text_version: 4 }];
   const pin = { repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) };
   const repo = { id: 1409552680, full_name: "mihailinl/astra-peak", owner: { id: 193032699 }, private: false, visibility: "public", default_branch: "main" };
   const c = await ingestRelease({
@@ -760,8 +760,71 @@ test("first-party content: a lease that confirms the parts still lists a first-p
     policy: { firstParty: { ...firstParty, pins: [pin] }, loaders }, state: emptyState(), reserved,
     deps: { github: fakeGithub({ zip, repo, release: { ...fixture("release.json"), tag_name: "v1.0.0" } }), gh: fakeGh({ sha: sha256(zip) }), probe: fakeProbe(), steam: fakeSteam(), workdir: tmpdir(), now: () => 1793448000 },
   });
+  assert.equal(c.verdict, "wait", JSON.stringify(c.findings));
+  assert.match(c.findings.find((f) => f.code === "W_CONTENT_UNCONFIRMED").message, /first-party\.json pins v1\.0\.0\/astra-gi\.zip with no content_confirmed/);
+  assert.equal(c.entry, undefined);
+});
+
+// ── first-party content, at accept time: the statement is read again against the policy of the day ──
+
+test("first-party content, accept: a statement withdrawn since ingest cannot list, and cannot ride a released hold", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
   assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
-  assert.deepEqual(c.entry.content_confirmed, { "market.rights.animations": 4 }, "the lease's confirmation, as for every release");
+  const now = 1793448000;
+  const policy = (...pins) => ({ ...firstParty, pins });
+  const { content_confirmed: _gone, ...bare } = pin;
+  const accept = (fp, candidate = c) => acceptCandidate(structuredClone(candidate), emptyState(), { reserved, now, firstParty: fp });
+
+  assert.equal(accept(policy(pin)).result, "listed", "the statement stands: listed");
+  const held = { ...structuredClone(c), verdict: "hold", findings: [{ code: "R_IDENTITY_CHANGED", message: "moved" }] };
+  const release = (fp) => acceptHeldCandidate(held, emptyState(), { reserved, now, releasedBy: "moderator", firstParty: fp, rebinding: true });
+  assert.equal(release(policy(pin)).result, "listed", "a hold released while the statement stands: listed");
+
+  const withdrawn = [
+    ["the map removed", policy(bare), /pins v1\.0\.0\/astra-gi\.zip with no content_confirmed/],
+    ["the pin gone", policy(), /has no pin for v1\.0\.0\/astra-gi\.zip/],
+    ["the pin of other bytes", policy({ ...pin, sha256: "0".repeat(64) }), /to other bytes/],
+    ["the map naming another text", policy({ ...pin, content_confirmed: { "market.rights.audio": 1 } }), /lacks market\.rights\.animations/],
+    ["the map emptied", policy({ ...pin, content_confirmed: {} }), /unusable content_confirmed/],
+    ["two pins for the release", policy(pin, { ...pin, content_confirmed: { "market.rights.animations": 2 } }), /has 2 pins/],
+  ];
+  for (const [what, fp, why] of withdrawn) {
+    for (const [path, r] of [["candidate", accept(fp)], ["released hold", release(fp)]]) {
+      assert.equal(r.result, "refused", `${what}, ${path}: ${JSON.stringify(r)}`);
+      assert.match(r.reason, /first-party and carries content parts, and first-party\.json no longer states their rights: it /);
+      assert.match(r.reason, why, `${what}, ${path}`);
+    }
+  }
+  assert.equal(accept(null).result, "refused", "no policy at all states nothing");
+});
+
+test("first-party content, accept: only a first-party entry with content is held to the pin, and a community entry is not", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const now = 1793448000;
+  const noContent = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: false });
+  assert.equal(noContent.c.entry.content.length, 0);
+  assert.equal(acceptCandidate(structuredClone(noContent.c), emptyState(), { reserved, now, firstParty: { ...firstParty, pins: [{ ...pin, sha256: sha256(noContent.zip) }] } }).result, "listed", "no content: nothing to state");
+  // a COMMUNITY candidate with content is held to its own confirmation (its entry's content_confirmed), never to a pin
+  const community = await run({ zip: coverZip(), request: { ...REQUEST, confirmed: [COVER] } });
+  assert.equal(community.verdict, "accept", JSON.stringify(community.findings));
+  assert.equal(community.meta.first_party, false);
+  assert.equal(acceptCandidate(structuredClone(community), emptyState(), { reserved, now, firstParty: { ...firstParty, pins: [] } }).result, "listed");
+});
+
+test("first-party content, signer: a candidate is listed on the pin's statement of the day it is signed, and refused when the file no longer holds it", async () => {
+  const { c, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const leased = (id) => ({ ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: id } });
+  for (const [id, map, result] of [["lease-fpc-1", ANIMATIONS_MAP, "listed"], ["lease-fpc-2", null, "refused"]]) {
+    const cat = makeCatalogue();
+    const file = path.join(cat.root, "first-party.json");
+    const fp = JSON.parse(fs.readFileSync(file, "utf8"));
+    fp.pins.push({ ...pin, ...(map ? { content_confirmed: map } : { content_confirmed: undefined }) });
+    fs.writeFileSync(file, JSON.stringify(fp));
+    const r = cat.sign({ candidates: [leased(id)] });
+    assert.deepEqual(r.accepted.map((a) => a.result), [result], JSON.stringify(r.accepted));
+    assert.deepEqual(cat.dist("games-index.json").signed.entries.map((e) => e.id), result === "listed" ? ["mihailinl/astra-peak"] : []);
+    if (result === "listed") assert.deepEqual(cat.dist("games-index.json").signed.entries[0].content_confirmed, ANIMATIONS_MAP);
+  }
 });
 
 test("first-party content: the gate takes a map only for every kind present, and says why when it does not", () => {
