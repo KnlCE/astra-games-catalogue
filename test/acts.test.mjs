@@ -374,6 +374,26 @@ test("promote makes a release GitHub's latest only when the index lists no highe
   assert.deepEqual(planOf().plan.map((p) => [p.want_prerelease, p.make_latest]), [[true, false]]);
 });
 
+test("a release of a repository that is the 0.2.7 source of several entries is never made GitHub's latest, only stable", async () => {
+  const c = makeCatalogue();
+  // death stranding (astra.death-stranding and astra.death-stranding-2), bepinex (unity, unity-il2cpp), reshade and the GTA trilogy share one "latest" per repository
+  const fp = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
+  const shared = [[1405082830, "astra-in-death-stranding"], [1408152993, "astra-bepinex"], [1412685270, "astra-reshade"], [1427110216, "astra-gta-trilogy"]];
+  const judged = { ran: ["check", "compat"] };
+  const cands = shared.map(([repo_id, slug]) => candidate({ account: "mihailinl", slug, repo_id, owner_id: 193032699, first_party: true, status: "listed", probe: judged }));
+  const single = candidate({ ...FP, version: "1.0.0", status: "listed", github_prerelease: undefined });
+  const r0 = c.sign({ candidates: [...cands, single] });
+  assert.deepEqual(r0.accepted.map((a) => a.result), ["listed", "listed", "listed", "listed", "listed"], JSON.stringify(r0.accepted));
+  const r = planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty: fp, state: loadState(c.data) });
+  assert.deepEqual(r.plan.map((p) => [p.repo_id, p.want_prerelease, p.make_latest]).sort(), [
+    [1405082830, false, false], [1408152993, false, false], [1409552680, false, true], [1412685270, false, false], [1427110216, false, false],
+  ], "stable for all of them; latest only for the repository that is one entry's source");
+  const gh = githubOfPrereleases();
+  const calls = [];
+  await applyPlan(r.plan, { getRelease: gh.api.getRelease, async setPrerelease(repo, _id, v, latest) { calls.push([repo, v, latest]); } });
+  assert.deepEqual(calls.sort(), [[1405082830, false, false], [1408152993, false, false], [1409552680, false, true], [1412685270, false, false], [1427110216, false, false]]);
+});
+
 test("the GitHub api sends the plan's make_latest and never decides it", async () => {
   const sent = [];
   const api = releasesApi({ token: "t", fetchImpl: async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200 }; } });
