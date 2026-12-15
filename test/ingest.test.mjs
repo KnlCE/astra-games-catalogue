@@ -631,6 +631,10 @@ const STATUS = [
   [true, "v0.4.0-beta.2", "0.4.0-beta.2", "prerelease"],
   [true, "il2cpp-v0.8.1-rc.1", "0.8.1-rc.1", "prerelease"],
   [true, "v0.1.0-discovery", "0.1.0-discovery", "prerelease"],
+  [true, "rc-v1.0.0", "1.0.0", "prerelease"],
+  [true, "beta-v1.0.0", "1.0.0", "prerelease"],
+  [true, "v0.3.2-rc.1-v0.3.2", "0.3.2", "prerelease"],
+  [true, "v0.1.0-v1.2.3", "1.2.3", "prerelease"],
   [false, "v1.0.0", "1.0.0", "listed"],
   [false, "v1.2.3-rc.1", "1.2.3-rc.1", "listed"],
 ];

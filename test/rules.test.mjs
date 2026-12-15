@@ -164,6 +164,14 @@ const PLAIN = [
   ["gta3-v0.3.1", "0.3.1"],
   ["v10.20.30", "10.20.30"],
   ["v1.0.0+build.5", "1.0.0+build.5"],
+  ["ds1-v0.1.1", "0.1.1"],
+  ["a.b-c-v1.0.0", "1.0.0"],
+  // a prefix is no pre-release word unless it IS the word between the separators
+  ["prefix-v1.0.0", "1.0.0"],
+  ["device-v1.0.0", "1.0.0"],
+  ["alphabet-v1.0.0", "1.0.0"],
+  ["gta3-trilogy-v1.0.0", "1.0.0"],
+  ["x-v1.0.0", "1.0.0"],
 ];
 const NOT_PLAIN = [
   ["v1.2.3-rc.1", "1.2.3-rc.1", "a release candidate"],
@@ -181,6 +189,18 @@ const NOT_PLAIN = [
   ["v01.2.3", "01.2.3", "a version that is no semver (leading zero)"],
   [null, "1.2.3", "no tag"],
   ["v1.2.3", undefined, "no version"],
+  // the manifest's version is plain, but the tag's prefix says pre-release (or is a version of its own)
+  ["rc-v0.3.2", "0.3.2", "a release-candidate prefix"],
+  ["beta-v1.0.0", "1.0.0", "a beta prefix"],
+  ["alpha-v1.0.0", "1.0.0", "an alpha prefix"],
+  ["pre-v1.0.0", "1.0.0", "a pre prefix"],
+  ["dev-v1.0.0", "1.0.0", "a dev prefix"],
+  ["rc1-v1.0.0", "1.0.0", "a numbered pre-release word"],
+  ["il2cpp-rc.2-v0.8.1", "0.8.1", "a pre-release word inside a longer prefix"],
+  ["gta3-beta-v0.3.1", "0.3.1", "a pre-release word inside a longer prefix"],
+  ["v0.3.2-rc.1-v0.3.2", "0.3.2", "a release candidate of 0.3.2 that names 0.3.2 again"],
+  ["v0.1.0-v1.2.3", "1.2.3", "a prefix that is a version of its own: a pre-release of 0.1.0 as much as 1.2.3 under a prefix"],
+  ["1.2.3-v1.2.3", "1.2.3", "a prefix that is a version of its own"],
 ];
 
 for (const [tag, version] of PLAIN) {
