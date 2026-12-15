@@ -238,6 +238,75 @@ test("promote puts a marked release somebody made stable by hand back to prerele
   assert.deepEqual(calls, [[8, false]], "a marked prerelease is left a prerelease");
 });
 
+// ── a first-party release listed at once (a plain tag: lib/ingest.mjs releaseStatus) and one still awaiting M_PROMOTE ──
+
+/** A catalogue whose first-party astra-peak has `listed` and `waiting` candidates signed, no M_PROMOTE; plan() is promote.yml's plan on the signed index. */
+function atOnceCatalogue({ listed = [], waiting = [] }) {
+  const c = makeCatalogue();
+  const mk = (version, status, floor) => {
+    const x = candidate({ ...FP, version, status });
+    if (floor) x.meta.compat_floor = floor;
+    return x;
+  };
+  c.sign({ candidates: [...listed.map(([v, f]) => mk(v, "listed", f)), ...waiting.map(([v, f]) => mk(v, "prerelease", f))] });
+  const firstParty = JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8"));
+  const plan = (state = loadState(c.data)) => planReleases({ index: c.dist("games-index.json").signed, withdrawn: c.dist("games-withdrawn.json").signed, firstParty, state });
+  return { c, plan };
+}
+
+/** A GitHub where every release is a prerelease, as the first-party workflows publish them; records what promote changes. */
+function githubOfPrereleases() {
+  const asked = [];
+  const changes = [];
+  return {
+    asked,
+    changes,
+    api: {
+      async getRelease(_r, tag) { asked.push(tag); return { id: asked.length, prerelease: true }; },
+      async setPrerelease(_r, id, v) { changes.push([id, v]); },
+    },
+  };
+}
+
+test("promote makes stable a first-party release the catalogue listed at once (no M_PROMOTE), unless a compat_floor says 0.2.7 cannot run it", async () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", "0.2.8"], ["1.1.0", null]] });
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status, e.meta.compat_floor]), [["1.0.0", "listed", "0.2.8"], ["1.1.0", "listed", undefined]]);
+  const r = plan();
+  assert.deepEqual(tags(r), [["v1.0.0", true], ["v1.1.0", false]], "a floored one stays a GitHub prerelease; the unfloored one becomes stable, as every listed first-party release does");
+  assert.equal(r.plan[0].floor, "0.2.8");
+  const gh = githubOfPrereleases();
+  await applyPlan(r.plan, gh.api);
+  assert.deepEqual(gh.changes, [[2, false]], "only v1.1.0 is flipped, to stable");
+});
+
+test("promote never flips a release the catalogue holds as a prerelease (a suffixed tag awaiting M_PROMOTE), listed ones beside it still go", async () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", null]], waiting: [["1.1.0-rc.1", null], ["1.2.0-rc.1", "0.2.8"]] });
+  assert.deepEqual(c.state("entries.json").map((e) => [e.entry.version, e.meta.status]), [["1.0.0", "listed"], ["1.1.0-rc.1", "prerelease"], ["1.2.0-rc.1", "prerelease"]]);
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.0.0"], "a catalogue prerelease is not in the signed index");
+  const r = plan();
+  assert.deepEqual(tags(r), [["v1.0.0", false]], "the plan has no row for either waiting release");
+  assert.deepEqual(r.held, []);
+  const gh = githubOfPrereleases();
+  await applyPlan(r.plan, gh.api);
+  assert.deepEqual(gh.asked, ["v1.0.0"], "GitHub is not even asked about the waiting releases");
+  assert.deepEqual(gh.changes, [[1, false]]);
+  // M_PROMOTE lists the unfloored one, and promote then treats it like any listed release
+  c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] });
+  assert.deepEqual(tags(plan()), [["v1.0.0", false], ["v1.1.0-rc.1", false]]);
+});
+
+test("promote holds back an index entry whose state row still says prerelease: a state out of step withholds, never promotes", () => {
+  const { c, plan } = atOnceCatalogue({ listed: [["1.0.0", null]] });
+  assert.deepEqual(tags(plan()), [["v1.0.0", false]]);
+  const stale = loadState(c.data);
+  stale.entries[0].meta.status = "prerelease";
+  const r = plan(stale);
+  assert.deepEqual(tags(r), []);
+  assert.deepEqual(r.held.map((h) => [h.tag, h.floor, h.why]), [["v1.0.0", null, "the catalogue state holds this release as a prerelease, not listed"]]);
+  const revoke = { rows: [{ act: "revoke", repo_id: 1409552680, versions: "*" }] };
+  assert.deepEqual(tags(planReleases({ index: c.dist("games-index.json").signed, withdrawn: revoke, firstParty: JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8")), state: stale })), [["v1.0.0", true]], "a revoke still demotes");
+});
+
 test("promote against a data checkout without entries.json, or a state that does not read, makes nothing stable and still demotes", () => {
   const { c, planFor } = flooredCatalogue();
   const empty = readPromoteState(tmpdir("agc-nostate-"));
