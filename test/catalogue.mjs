@@ -114,7 +114,7 @@ let nextRepo = 910000000;
  * @param {{account?: string, slug?: string, repo_id?: number, owner_id?: number, version?: string,
  *          kind?: "integration"|"foundation", appid?: number, engine?: string, descriptor?: object|null,
  *          foundation?: object|null, manifest_id?: string, status?: string, first_party?: boolean, released_at?: number,
- *          probe?: {ran: string[]}}} o
+ *          probe?: {ran: string[]}, github_prerelease?: boolean}} o
  */
 export function candidate(o = {}) {
   const account = o.account ?? "author";
@@ -171,6 +171,8 @@ export function candidate(o = {}) {
       binding: { account, repo_id, repo_owner_id: owner_id, binding_token: `token_${repo_id}_abcdefgh` },
       online: [],
       ...(o.probe ? { probe: o.probe } : {}),
+      // GitHub's own flag, as ingest records it; absent on a candidate from before it was recorded
+      ...(typeof o.github_prerelease === "boolean" ? { github_prerelease: o.github_prerelease } : {}),
     },
   };
 }

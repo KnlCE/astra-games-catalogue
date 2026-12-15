@@ -64,7 +64,9 @@ catalogue gives you is *where it came from*, not a promise that it is safe.
   for a missing pin is admitted by the next sign or re-sign once its pin lands
   with the same digest. The pin is the review: a first-party release whose tag
   has no semver pre-release suffix (`v0.3.2`, `il2cpp-v0.8.1`) is **listed**
-  as soon as its pin matches, although the first-party workflows publish every
+  as soon as a pin row matching its bytes exists (`require_pin: false` is not a
+  pin, and a moderator accepting an unpinned hold is not one either: such a
+  release is stored as a prerelease and waits for `M_PROMOTE`), although the first-party workflows publish every
   release as a GitHub prerelease (so that Astra 0.2.7, which installs GitHub's
   newest stable release, keeps the last stable one). A tag with a suffix
   (`v1.2.3-rc.1`, `v0.4.0-beta.2`) that GitHub marks prerelease is stored as a

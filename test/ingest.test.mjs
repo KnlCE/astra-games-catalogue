@@ -558,9 +558,9 @@ test("first-party.json: every pin names a listed repository, a plain tag, astra-
 
 // ── first-party by digest pin (merged §5.1) ─────────────────────────────
 
-function firstPartyRun({ pins = [], zip = stagingZip(fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK")), prerelease = false, probe = fakeProbe(), state = emptyState(), tag = "v1.0.0" } = {}) {
+function firstPartyRun({ pins = [], zip = stagingZip(fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK")), prerelease = false, probe = fakeProbe(), state = emptyState(), tag = "v1.0.0", requirePin = true } = {}) {
   const repo = { id: 1409552680, full_name: "mihailinl/astra-peak", owner: { id: 193032699 }, private: false, visibility: "public", default_branch: "main" };
-  const policy = { firstParty: { ...firstParty, pins }, loaders };
+  const policy = { firstParty: { ...firstParty, pins, rule: { ...firstParty.rule, require_pin: requirePin } }, loaders };
   const gh = fakeGh({ sha: sha256(zip) });
   return ingestRelease({
     request: { repo_id: 1409552680, tag },
@@ -614,11 +614,11 @@ test("first-party: no pin holds, a wrong pin refuses, and a GitHub prerelease wi
  * One first-party release of astra.peak at `tag`/`version` (the manifest names the version the tag names),
  * pinned unless `pinned` is false. The pin is of the zip's own bytes.
  */
-async function peakAt({ tag, version, prerelease, pinned = true, pin = null }) {
+async function peakAt({ tag, version, prerelease, pinned = true, pin = null, requirePin = true }) {
   const text = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK").replace('version = "1.0.0"', `version = "${version}"`);
   const zip = stagingZip(text);
   const pins = pinned ? [{ repository_id: 1409552680, tag, asset: "astra-gi.zip", sha256: pin ?? sha256(zip) }] : [];
-  return { ...(await firstPartyRun({ zip, pins, prerelease, tag })), zip };
+  return { ...(await firstPartyRun({ zip, pins, prerelease, tag, requirePin })), zip };
 }
 
 // the catalogue's status of a first-party release: [GitHub prerelease?, tag, version] → status
@@ -639,6 +639,7 @@ for (const [gh, tag, version, status] of STATUS) {
     const { c } = await peakAt({ tag, version, prerelease: gh });
     assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
     assert.equal(c.meta.status, status);
+    assert.equal(c.meta.github_prerelease, gh);
     assert.equal(c.meta.first_party, true);
     assert.equal(c.entry.version, version);
   });
@@ -648,7 +649,8 @@ test("first-party: a GitHub prerelease with a plain tag and no pin is held, neve
   const { c, zip } = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: true, pinned: false });
   assert.equal(c.verdict, "hold");
   assert.deepEqual(codes(c).filter((x) => /^(H|E|W)_/.test(x)), ["H_FIRST_PARTY_UNPINNED"], JSON.stringify(c.findings));
-  assert.equal(c.meta.status, "listed", "what the status will be once held releases are admitted");
+  assert.equal(c.meta.status, "prerelease", "unpinned: ingest does not call it listed");
+  assert.equal(c.meta.github_prerelease, true, "GitHub's own flag travels with the candidate, for accept to decide with the pin of that moment");
   // the signer: held, not in the index
   const cat = makeCatalogue();
   const leased = { ...JSON.parse(JSON.stringify(c)), request: { ...c.request, lease_id: "lease-fp-1" } };
@@ -664,6 +666,14 @@ test("first-party: a GitHub prerelease with a plain tag and no pin is held, neve
   const r2 = cat.sign({ now: T0 + 10 });
   assert.deepEqual(r2.pinnedHoldsAdmitted.map((a) => a.result), ["listed"]);
   assert.deepEqual(cat.dist("games-index.json").signed.entries.map((e) => e.id), ["mihailinl/astra-peak"]);
+});
+
+test("first-party: require_pin false lets an unpinned release through the pin rule, but a GitHub prerelease with a plain tag is then NOT listed", async () => {
+  const open = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: true, pinned: false, requirePin: false });
+  assert.equal(open.c.verdict, "accept", JSON.stringify(open.c.findings));
+  assert.equal(open.c.meta.status, "prerelease", "no pin row is no review: the listing waits for M_PROMOTE");
+  const stable = await peakAt({ tag: "v1.0.0", version: "1.0.0", prerelease: false, pinned: false, requirePin: false });
+  assert.equal(stable.c.meta.status, "listed", "a release GitHub does not mark prerelease is listed as ever");
 });
 
 test("first-party: a pin of other bytes refuses a GitHub prerelease with a plain tag, and no pin holds a suffixed one too", async () => {
