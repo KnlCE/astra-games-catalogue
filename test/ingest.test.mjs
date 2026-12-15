@@ -16,6 +16,7 @@ import { acceptCandidate, acceptHeldCandidate } from "../lib/accept.mjs";
 import { bindingTokenSha256, ingestRelease, parseRequest } from "../lib/ingest.mjs";
 import { descriptorDigest } from "../lib/model.mjs";
 import { binaryProbe } from "../lib/probe.mjs";
+import { firstPartyContentRights } from "../lib/provenance.mjs";
 import { firstPartyRightsGate } from "../lib/rights.mjs";
 import { folderPartDigest, loadReserved, readTomlFile } from "../lib/schemas.mjs";
 import { MAX_PARTS, projectCandidate } from "../lib/service.mjs";
@@ -849,6 +850,25 @@ test("first-party content: the gate takes a map only for every kind present, and
   for (const kind of ["", "terms", "command", "constructor", "__proto__", "toString", undefined]) {
     assert.match(why([part(kind)], { ...ANIMATIONS_MAP, "market.terms.line": 1, "market.rights.command": 1 }), /whose zip has part kind .*which no rights text covers/, `kind ${JSON.stringify(kind)} has no rights text`);
   }
+});
+
+test("firstPartyContentRights is the pin, then the gate: ingest, accept and promote ask the same thing", async () => {
+  const { zip, pin } = await peakContent({ map: ANIMATIONS_MAP });
+  const src = { repo_id: pin.repository_id, release_tag: pin.tag, asset: pin.asset, sha256: pin.sha256.toUpperCase() };
+  const content = [{ path: "animations/run.glb", kind: "animations", sha256: sha256(ANIMATION_GLB) }];
+  const ask = (...pins) => firstPartyContentRights({ firstParty: { ...firstParty, pins }, src, content });
+  assert.deepEqual(ask(pin), { unconfirmed: [], contentConfirmed: ANIMATIONS_MAP, reason: null }, "a digest in capitals is the same digest");
+  assert.deepEqual(ask(pin).contentConfirmed, firstPartyRightsGate(content, pin.content_confirmed).contentConfirmed);
+  const { content_confirmed: _gone, ...bare } = pin;
+  const lapsed = { "no pin": [], "no map": [bare], "other bytes": [{ ...pin, sha256: "0".repeat(64) }], "two pins": [pin, pin], "another text": [{ ...pin, content_confirmed: { "market.rights.art": 1 } }] };
+  for (const [what, pins] of Object.entries(lapsed)) {
+    const r = ask(...pins);
+    assert.deepEqual(r.unconfirmed, content, what);
+    assert.equal(r.contentConfirmed, null, what);
+    assert.equal(typeof r.reason, "string", what);
+  }
+  assert.equal(firstPartyContentRights({ firstParty: null, src, content }).contentConfirmed, null, "no policy at all states nothing");
+  assert.ok(zip);
 });
 
 test("first-party content: the wait names first-party.json and what it lacks, never the site's release page", async () => {
