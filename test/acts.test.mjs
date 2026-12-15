@@ -307,6 +307,14 @@ test("promote holds back an index entry whose state row still says prerelease: a
   assert.deepEqual(tags(planReleases({ index: c.dist("games-index.json").signed, withdrawn: revoke, firstParty: JSON.parse(fs.readFileSync(path.join(c.root, "first-party.json"), "utf8")), state: stale })), [["v1.0.0", true]], "a revoke still demotes");
 });
 
+test("M_PROMOTE of a first-party release already listed on its pin is refused, and says why no promotion is needed", () => {
+  const { c } = atOnceCatalogue({ listed: [["1.0.0", null]], waiting: [["1.1.0-rc.1", null]] });
+  const r = c.sign({ acts: [act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.0.0" }), act("M_PROMOTE", { entry_id: "mihailinl/astra-peak", version: "1.1.0-rc.1" })] });
+  assert.equal(r.refusedActs.length, 1);
+  assert.match(r.refusedActs[0].problems[0], /mihailinl\/astra-peak 1\.0\.0 is listed, not a prerelease: a first-party release whose tag has no pre-release suffix is listed on its pin/);
+  assert.deepEqual(c.dist("games-index.json").signed.entries.map((e) => e.version), ["1.0.0", "1.1.0-rc.1"], "the waiting one is promoted by the same run");
+});
+
 test("promote against a data checkout without entries.json, or a state that does not read, makes nothing stable and still demotes", () => {
   const { c, planFor } = flooredCatalogue();
   const empty = readPromoteState(tmpdir("agc-nostate-"));
