@@ -104,6 +104,10 @@ def _load_content_checker():
     import importlib.util
     spec = importlib.util.spec_from_file_location("check_content_goldens", VENDOR / "tools" / "check-content-goldens.py")
     mod = importlib.util.module_from_spec(spec)
+    # Registered BEFORE it runs, as `import` does: a @dataclass in the module
+    # looks its own module up in sys.modules while the class is being built
+    # (AstraPlugins eb5655e added the first one, and the load died there).
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 
