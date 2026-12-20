@@ -12,7 +12,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { CODES } from "../lib/codes.mjs";
-import { engineCodeFindings, descriptorCodes, manifestFindings, skeleton, entryIdFor, tagIsPlainRelease, tagNamesVersion } from "../lib/rules.mjs";
+import { communityLimitFindings, engineCodeFindings, descriptorCodes, manifestFindings, ruleThirdPartySource, skeleton, entryIdFor, tagIsPlainRelease, tagNamesVersion } from "../lib/rules.mjs";
 import { loadReserved, readTomlFile, validateMany } from "../lib/schemas.mjs";
 import { VENDOR } from "../lib/vendored.mjs";
 
@@ -37,6 +37,8 @@ const RULE_CODE = {
   "tools-over-16-without-game": CODES.E_TOOLS_OVER_16_WITHOUT_GAME,
   "work-ended-misdeclared": CODES.E_WORK_ENDED_MISDECLARED,
   "knowledge-without-licence": CODES.E_KNOWLEDGE_WITHOUT_LICENCE,
+  "third-party-source": CODES.E_THIRD_PARTY_SOURCE,
+  "third-party-folder-overlap": CODES.E_THIRD_PARTY_FOLDER_OVERLAP,
 };
 
 for (const v of vectors.manifests.valid) {
@@ -62,6 +64,53 @@ for (const v of vectors.manifests.invalid) {
     }
   });
 }
+
+// ── [[integration.third_party]] (manifest.md §2.11) ───────────────────────
+
+const fpCodes = (m) => manifestFindings(m, { reserved, firstParty: true }).map((f) => f.code);
+
+test("third party: a community release carrying the table is refused; the same manifest is valid first-party", () => {
+  const m = load("manifests/valid/third-party.toml");
+  assert.deepEqual(communityLimitFindings(m).map((f) => f.code), [CODES.E_COMMUNITY_THIRD_PARTY]);
+  assert.deepEqual(fpCodes(m), []);
+  assert.deepEqual(communityLimitFindings(load("manifests/valid/game-specific-link.toml")), [], "no table, no limit");
+});
+
+test("third party: a url or a page on another host is refused", () => {
+  const m = load("manifests/valid/third-party.toml");
+  const urls = [
+    "https://gitlab.com/someone/some-mod/releases/download/v1.2.0/SomeMod-1.2.0.zip",
+    "http://github.com/someone/some-mod/releases/download/v1.2.0/SomeMod-1.2.0.zip",
+    "https://objects.githubusercontent.com/someone/some-mod/releases/download/v1.2.0/SomeMod-1.2.0.zip",
+    "https://github.com/someone/some-mod/archive/refs/tags/v1.2.0.zip",
+  ];
+  for (const url of urls) {
+    const doc = structuredClone(m);
+    doc.integration.third_party[0].url = url;
+    assert.equal(validateMany([{ schema: "manifest", doc }])[0].ok, false, url);
+  }
+  const page = structuredClone(m);
+  page.integration.third_party[0].page = "https://codeberg.org/someone/some-mod";
+  assert.equal(validateMany([{ schema: "manifest", doc: page }])[0].ok, false, "the schema refuses a page off github.com");
+  assert.equal(ruleThirdPartySource(page), false, "and so does third-party-source");
+  const other = structuredClone(m);
+  other.integration.third_party[0].page = "https://github.com/someone-else/some-mod";
+  assert.equal(validateMany([{ schema: "manifest", doc: other }])[0].ok, true, "another repository is not the schema's to see");
+  assert.deepEqual(fpCodes(other), [CODES.E_THIRD_PARTY_SOURCE]);
+});
+
+test("third party: an id named twice, and a ${game_root} game file in a folder, on it or on its way", () => {
+  const m = load("manifests/valid/third-party.toml");
+  const twice = structuredClone(m);
+  twice.integration.third_party[1].id = twice.integration.third_party[0].id;
+  assert.deepEqual(fpCodes(twice), [CODES.E_MANIFEST_INVALID]);
+  for (const to of ["${game_root}/plugins/SomeMod/SomeMod.dll", "${game_root}/PLUGINS/somemod", "${game_root}/plugins"]) {
+    assert.deepEqual(fpCodes({ ...m, game_files: [{ from: "x.dll", to }] }), [CODES.E_THIRD_PARTY_FOLDER_OVERLAP], to);
+  }
+  for (const to of ["${game_root}/plugins/Other/x.dll", "${game_root}/pluginsX/x.dll", "${game}/plugins/SomeMod/x.dll"]) {
+    assert.deepEqual(fpCodes({ ...m, game_files: [{ from: "x.dll", to }] }), [], to);
+  }
+});
 
 test("hostile descriptor hijack-updates-code-squatting: engine-code-taken against the golden owner", () => {
   const owner = load("manifests/valid/foundation-owns-engine.toml");

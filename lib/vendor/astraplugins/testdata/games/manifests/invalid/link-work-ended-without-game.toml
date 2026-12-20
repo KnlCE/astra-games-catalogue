@@ -1,4 +1,4 @@
-# VENDORED from mihailinl/AstraPlugins at b37a8ddef3c268dd2e2eb8957244edf85387995d, path testdata/games/manifests/invalid/link-work-ended-without-game.toml.
+# VENDORED from mihailinl/AstraPlugins at 7bd59deebaba1f5f9d56ed50f0ee019c25447061, path testdata/games/manifests/invalid/link-work-ended-without-game.toml.
 # Do not edit. lib/vendored.mjs (canary K9/K12) compares everything below the next line with that commit.
 # END OF VENDOR HEADER
 # Invalid (semantic, work-ended-misdeclared): work_ended from a GI with no danger = "game" tool, so no
