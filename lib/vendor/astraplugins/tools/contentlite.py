@@ -1,4 +1,4 @@
-# VENDORED from mihailinl/AstraPlugins at 7bd59deebaba1f5f9d56ed50f0ee019c25447061, path tools/contentlite.py.
+# VENDORED from mihailinl/AstraPlugins at d9401a9cd03bd0392be433ca4c766846347dacfd, path tools/contentlite.py.
 # Do not edit. lib/vendored.mjs (canary K9/K12) compares everything below the next line with that commit.
 # END OF VENDOR HEADER
 #!/usr/bin/env python3
