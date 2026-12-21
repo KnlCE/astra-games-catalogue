@@ -994,6 +994,48 @@ test("a community prerelease is refused even with a plain tag: the first-party r
   assert.equal(c.entry, undefined);
 });
 
+// ── [[integration.third_party]]: first-party only (manifest.md §2.11) ───────
+//
+// gi-probe 0.7.0 and 0.9.1 do not know the table, so the community limit is
+// the catalogue's own (rules.mjs communityLimitFindings).
+
+const THIRD_PARTY = `
+[[integration.third_party]]
+id = "some-mod"
+name = "Some Mod"
+author = "someone"
+license = "MIT"
+page = "https://github.com/someone/some-mod/releases/tag/v1.2.0"
+url = "https://github.com/someone/some-mod/releases/download/v1.2.0/SomeMod-1.2.0.zip"
+version = "1.2.0"
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+size = 2878615
+folder = "plugins/SomeMod"
+keep_if_others_in = ["plugins"]
+
+[integration.third_party.why]
+en = "Petting needs Some Mod."
+`;
+
+const FIRST_PARTY_MANIFEST = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.peak").replace("Staging C# test integration", "Astra in PEAK");
+
+test("a community release that names a mod by someone else is refused: community-limit{rule=third-party}", async () => {
+  const c = await run({ zip: stagingZip(fixtureText("astra-gi.toml") + THIRD_PARTY) });
+  assert.equal(c.verdict, "refuse");
+  assert.ok(codes(c).includes("E_COMMUNITY_THIRD_PARTY"), JSON.stringify(c.findings));
+  assert.ok(!codes(c).includes("E_MANIFEST_INVALID"), "the manifest itself is valid");
+});
+
+test("first-party: a mod by someone else is listed, and one off its author's GitHub release is refused", async () => {
+  const zip = stagingZip(FIRST_PARTY_MANIFEST + THIRD_PARTY);
+  const { c } = await firstPartyRun({ zip, pins: [{ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(zip) }] });
+  assert.equal(c.verdict, "accept", JSON.stringify(c.findings));
+  const mirror = stagingZip(FIRST_PARTY_MANIFEST + THIRD_PARTY.replace("https://github.com/someone/some-mod/releases/download/", "https://mirror.example/someone/some-mod/releases/download/"));
+  const { c: m } = await firstPartyRun({ zip: mirror, pins: [{ repository_id: 1409552680, tag: "v1.0.0", asset: "astra-gi.zip", sha256: sha256(mirror) }] });
+  assert.equal(m.verdict, "refuse");
+  assert.ok(codes(m).includes("E_MANIFEST_INVALID"), JSON.stringify(m.findings));
+});
+
 test("a community id with the first-party prefix is reserved", async () => {
   const m = fixtureText("astra-gi.toml").replace("astra-staging-author.staging-csharp-gi", "astra.staging");
   const c = await run({ zip: stagingZip(m), manifestId: "astra.staging" });

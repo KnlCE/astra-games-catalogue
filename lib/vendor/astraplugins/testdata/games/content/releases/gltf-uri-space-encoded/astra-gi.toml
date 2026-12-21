@@ -1,4 +1,4 @@
-# VENDORED from mihailinl/AstraPlugins at b37a8ddef3c268dd2e2eb8957244edf85387995d, path testdata/games/content/releases/gltf-uri-space-encoded/astra-gi.toml.
+# VENDORED from mihailinl/AstraPlugins at d9401a9cd03bd0392be433ca4c766846347dacfd, path testdata/games/content/releases/gltf-uri-space-encoded/astra-gi.toml.
 # Do not edit. lib/vendored.mjs (canary K9/K12) compares everything below the next line with that commit.
 # END OF VENDOR HEADER
 # content check golden: a .gltf buffer uri data/Base%20Color.bin, naming the file
