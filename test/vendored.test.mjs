@@ -9,9 +9,11 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
-import { checkVendored, PINS, shaOf, vendoredPath } from "../lib/vendored.mjs";
+import { checkVendored, heldNotes, PINS, shaOf, VENDOR, vendoredPath } from "../lib/vendored.mjs";
 
 const CHECKOUTS = { "astra-registry": process.env.ASTRA_REGISTRY_CHECKOUT, astraplugins: process.env.ASTRAPLUGINS_CHECKOUT };
 
@@ -25,19 +27,37 @@ for (const upstream of Object.keys(PINS)) {
   });
 }
 
-test("an edited vendored file is caught", () => {
-  const file = vendoredPath("astra-registry", "bot/lib/certificate.mjs");
-  const original = fs.readFileSync(file);
+// On a copy: the other test files import the real ones, and run at the same time.
+test("an edited vendored file is caught, and so is one that no list names", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vendored-"));
   try {
+    fs.cpSync(VENDOR, dir, { recursive: true });
+    const checkout = CHECKOUTS["astra-registry"] ?? null;
+    const said = (o = {}) => checkVendored({ upstream: "astra-registry", vendor: dir, ...o });
+    assert.deepEqual(said(), [], "the untouched copy was refused, so the cases below prove nothing");
+    const file = path.join(dir, "astra-registry", "bot/lib/certificate.mjs");
+    const original = fs.readFileSync(file);
     fs.writeFileSync(file, Buffer.concat([Buffer.from("// local tweak\n"), original]));
-    assert.ok(checkVendored({ upstream: "astra-registry" }).some((p) => p.includes("certificate.mjs")));
-    if (CHECKOUTS["astra-registry"]) {
+    assert.ok(said().some((p) => p.includes("certificate.mjs")));
+    if (checkout) {
       fs.writeFileSync(file, Buffer.concat([original, Buffer.from("\n// local tweak\n")]));
-      assert.ok(checkVendored({ upstream: "astra-registry", checkout: CHECKOUTS["astra-registry"] }).some((p) => p.includes("differs")));
+      assert.ok(said({ checkout }).some((p) => p.includes("differs")));
     }
-  } finally {
     fs.writeFileSync(file, original);
+    fs.writeFileSync(path.join(dir, "astra-registry", "bot/lib/dropped.mjs"), original);
+    assert.deepEqual(said().map((p) => p.includes("bot/lib/dropped.mjs is in no list")), [true]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("every held file is said out loud, and with a clone, what upstream did to it since", () => {
+  const checkout = CHECKOUTS["astra-registry"] ?? null;
+  const notes = heldNotes({ upstream: "astra-registry", checkout, upstreamRef: checkout && "origin/main" });
+  assert.equal(notes.length, Object.keys(PINS["astra-registry"].held).length);
+  assert.match(notes[0], /bot\/lib\/certificate\.mjs is held at 920be6c on purpose/);
+  if (checkout) assert.match(notes[0], /upstream has changed it since: /);
+  assert.deepEqual(heldNotes({ upstream: "astraplugins" }), []);
 });
 
 test("a held file names its own commit, and is one of the vendored files", () => {
@@ -50,7 +70,7 @@ test("a held file names its own commit, and is one of the vendored files", () =>
   assert.equal(shaOf("astra-registry", "bot/lib/sign.mjs"), sha);
 });
 
-// The reason they are held: astra-registry's newer copies accept all three.
+// The reason it is held: astra-registry's newer copy accepts all three.
 test("the held certificate rows refuse another workflow, a self-hosted runner and a build no push started", async () => {
   const { CERTIFICATE_FIELDS, checkCertificateRows } = await import("../lib/vendor/astra-registry/bot/lib/certificate.mjs");
   const signerWorkflow = "mihailinl/AstraPlugins/.github/workflows/gi-release.yml";
