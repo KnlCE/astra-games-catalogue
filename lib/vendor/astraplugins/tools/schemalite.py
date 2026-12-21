@@ -1,4 +1,4 @@
-# VENDORED from mihailinl/AstraPlugins at b37a8ddef3c268dd2e2eb8957244edf85387995d, path tools/schemalite.py.
+# VENDORED from mihailinl/AstraPlugins at d9401a9cd03bd0392be433ca4c766846347dacfd, path tools/schemalite.py.
 # Do not edit. lib/vendored.mjs (canary K9/K12) compares everything below the next line with that commit.
 # END OF VENDOR HEADER
 #!/usr/bin/env python3
