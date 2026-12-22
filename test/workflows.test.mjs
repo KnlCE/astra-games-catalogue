@@ -226,6 +226,16 @@ test("sign.yml pulls its work: no event payload, a skip when there is nothing to
   assert.match(read("resign.yml"), /\n {2}schedule:\n/, "resign.yml keeps the daily re-sign");
 });
 
+test("a merged policy file is signed at once: resign.yml runs on main when one changes, and on no other push", () => {
+  const t = read("resign.yml");
+  const push = /\n {2}push:\n {4}branches: \[main\]\n {4}paths: \[([^\]]+)\]\n/.exec(t);
+  assert.ok(push, "resign.yml has no push trigger limited to main and to named files");
+  const paths = push[1].split(", ");
+  assert.deepEqual(paths, ["first-party.json", "loaders.json", "excluded.json"]);
+  for (const f of paths) assert.ok(fs.existsSync(path.join(ROOT, f)), `${f} is not in the repository, so its merge would sign nothing`);
+  assert.doesNotMatch(t, /pull_request/, "a pull request must never start the re-signer");
+});
+
 test("games-service: only the work and report jobs enter it, never beside a secret, and every one of them does", () => {
   const SERVICE_JOBS = { "ingest.yml": ["work", "report"], "sign.yml": ["work", "report"] };
   for (const f of files) {
