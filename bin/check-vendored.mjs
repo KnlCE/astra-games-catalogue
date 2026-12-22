@@ -9,7 +9,7 @@
 //   node bin/check-vendored.mjs --upstream astraplugins --checkout <clone> --watch   (upstream ref = origin/<the pin's watch branch>)
 //   node bin/check-vendored.mjs --vendor astra-registry --checkout <clone>   (re-vendor at the pin)
 
-import { checkVendored, PINS, vendorFrom } from "../lib/vendored.mjs";
+import { checkVendored, heldNotes, PINS, vendorFrom } from "../lib/vendored.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -35,6 +35,7 @@ for (const upstream of upstreams) {
   const upstreamRef = opt("--upstream-ref") ?? (args.includes("--watch") ? `origin/${PINS[upstream].watch}` : null);
   const problems = checkVendored({ upstream, checkout, upstreamRef });
   for (const p of problems) console.error(`FAIL  ${p}`);
+  for (const n of heldNotes({ upstream, checkout, upstreamRef })) console.log(`note  ${n}`);
   if (!problems.length) console.log(`ok    ${upstream} equals ${PINS[upstream].repo}@${PINS[upstream].sha}${checkout ? "" : " (headers only)"}`);
   bad += problems.length;
 }
